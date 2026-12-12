@@ -2,8 +2,9 @@ name: memci
 description: Report benchmark allocation and binary size changes against the base branch.
 
 # Runs in the pull request's context and so must be treated as untrusted: it
-# builds and runs PR code. It takes no write permissions and only produces an
-# artifact. Posting that to the PR is memci/comment's job.
+# builds and runs PR code. It takes no write permissions and no secrets, and only
+# produces artifacts. Posting the report to the PR and uploading to MemBrowse is
+# memci/publish's job, in a workflow_run job that runs no PR code.
 
 inputs:
   args:
@@ -19,10 +20,17 @@ inputs:
     description: |
       Builds to size-profile: either a JSON array, or the path of a .json file
       in the repo holding one. Each entry is one binary:
-        build - shell command, run from the root of each checkout
-        elf   - where build leaves the binary, relative to the checkout
-        name  - label in the report, defaults to the elf's base name
-        mem   - measure the loadable image plus .bss instead of the file
+        build            - shell command, run from the root of each checkout
+        elf              - where build leaves the binary, relative to the checkout
+        name             - label in the report, defaults to the elf's base name
+        mem              - measure the loadable image plus .bss instead of the file
+        membrowse        - make a MemBrowse report of the head build, which
+                           memci/publish uploads
+        ld, defsym       - linker script and --defsym values that report's regions come from
+        upload_artifacts - files kept in the memci-artifacts artifact: elf, bindiff,
+                           or all
+      With a file, a target the base revision's copy of it does not list is
+      built on the head only and reported as new.
     default: ""
 
 runs:
@@ -32,6 +40,7 @@ runs:
       env:
         BASE: ${{ github.event.pull_request.base.ref || github.event.repository.default_branch }}
         HEAD: ${{ github.head_ref || github.ref_name }}
+        BEFORE: ${{ github.event.before }}
         ARGS: ${{ inputs.args }}
         BINDIFF: ${{ inputs.bindiff }}
         TARGETS: ${{ inputs.targets }}
@@ -51,9 +60,16 @@ runs:
         if [ "${GITHUB_EVENT_NAME}" = pull_request ] && [ "$(git rev-parse HEAD)" = "${GITHUB_SHA}" ]; then
           mapfile -t parents < <(git cat-file -p HEAD | awk '/^parent /{print $2} /^$/{exit}')
         fi
+        # On push the checkout is the new tip, so compare against the tip it
+        # replaced. Pushing a new branch has no previous tip (all zeros), and a
+        # force push may have left it unreachable: both fall back to the base
+        # branch.
         if [ "${#parents[@]}" -eq 2 ] && [ "${parents[1]}" = "${PR_HEAD_SHA}" ] &&
           git fetch --no-tags --depth=1 origin "+${parents[0]}:refs/memci/base"; then
           BASE_LABEL="${BASE}@${parents[0]:0:7}"
+        elif [ "${GITHUB_EVENT_NAME}" = push ] && [ -n "${BEFORE//0/}" ] &&
+          git fetch --no-tags --depth=1 origin "+${BEFORE}:refs/memci/base"; then
+          BASE_LABEL="${HEAD}@${BEFORE:0:7}"
         else
           if [ "${GITHUB_EVENT_NAME}" = pull_request ]; then
             echo "::warning::checkout is not GitHub's merge of the PR; comparing against the tip of ${BASE}, which may include changes made after this PR's base"
@@ -80,6 +96,8 @@ runs:
         "${RUNNER_TEMP}/memci" -base "${RUNNER_TEMP}/base" \
           -base-ref "${BASE_LABEL}" -head-ref "${HEAD}" -bindiff "${BINDIFF}" \
           ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} \
+          -artifacts-dir "${RUNNER_TEMP}/memci-artifacts" \
+          -membrowse-dir "${RUNNER_TEMP}/memci-membrowse" \
           ${ARGS} -o "${RUNNER_TEMP}/memci-report.md"
 
     - if: always()
@@ -94,9 +112,23 @@ runs:
           echo "memci wrote no report; see the failure above." >> "${GITHUB_STEP_SUMMARY}"
         fi
 
+    # The report, and the MemBrowse request bodies of targets with
+    # "membrowse": true, for memci/publish. They land in the artifact as
+    # memci-report.md and memci-membrowse/.
     - if: always()
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       with:
         name: memci-report
-        path: ${{ runner.temp }}/memci-report.md
+        path: |
+          ${{ runner.temp }}/memci-report.md
+          ${{ runner.temp }}/memci-membrowse/
         if-no-files-found: warn
+
+    # What the targets asked to keep with upload_artifacts, a directory per
+    # target. Built from PR code like the report: data to inspect, not to run.
+    - if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: memci-artifacts
+        path: ${{ runner.temp }}/memci-artifacts
+        if-no-files-found: ignore

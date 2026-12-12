@@ -26,7 +26,14 @@ jobs:
       # would leave the size half untested.
       - run: go install github.com/soypat/tinyboot/cmd/bindiff@latest
 
-      # No second toolchain is installed: memci runs whatever a target's build
-      # command says, so the multi-target report is exercised with two go
-      # builds that differ in their flags.
+      # The TinyGo end-to-end test builds testdata/tinygo-main for the Pico;
+      # without TinyGo it skips. 0.45 builds with Go 1.26 and 1.27 only.
+      - uses: acifani/setup-tinygo@f51bf108c9895381060398804ce6cf6f62692106 # v3.0.1
+        with:
+          tinygo-version: "0.45.0"
+          install-binaryen: "false"
+      - run: echo "TINYGOROOT=$(tinygo env TINYGOROOT)" >> "$GITHUB_ENV"
+
+      # The multi-target report is exercised with two go builds that differ in
+      # their flags; TinyGo is there for the firmware test alone.
       - run: go test ./...

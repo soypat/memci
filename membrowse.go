@@ -21,8 +21,8 @@ import (
 )
 
 // mbWriter writes the request bodies of a MemBrowse upload to -membrowse-dir:
-// one report per target and the benchmark metrics. Until memci sends them
-// itself, this is what a later step posts to the portal.
+// one report per target with "membrowse": true, and the benchmark metrics.
+// memci -membrowse-upload, which memci/publish runs, sends them.
 //
 // One Builder, Script and pair of Analyses serve every target and both
 // revisions, so analyzing many targets costs the memory of the largest.
@@ -64,7 +64,8 @@ func newMBWriter(cfg config) (*mbWriter, error) {
 
 // report analyzes both builds of a target and writes the head's report. The
 // report is marked identical, and carries no analysis, when the base is the
-// head's parent and the two footprints match.
+// head's parent and the two footprints match. A target with no base build,
+// basePath "", is reported in full.
 //
 // A linker script the base revision does not have yet is no error: its build
 // is analyzed with inferred regions, and differs from the head's.
@@ -86,8 +87,10 @@ func (w *mbWriter) report(cfg config, t target, basePath, headPath string) error
 		}
 		return nil
 	}
-	if err := analyze(cfg.baseDir, cfg.baseRef, basePath, &w.base); err != nil {
-		return err
+	if basePath != "" {
+		if err := analyze(cfg.baseDir, cfg.baseRef, basePath, &w.base); err != nil {
+			return err
+		}
 	}
 	if err := analyze(cfg.headDir, cfg.headRef, headPath, &w.head); err != nil {
 		return err
@@ -96,7 +99,7 @@ func (w *mbWriter) report(cfg config, t target, basePath, headPath string) error
 		w.target = t.Name
 	}
 	w.meta.Target = t.Name
-	w.meta.Identical = w.meta.Git.Parent == w.baseCommit && w.head.Equal(&w.base)
+	w.meta.Identical = basePath != "" && w.meta.Git.Parent == w.baseCommit && w.head.Equal(&w.base)
 	r := membrowse.Report{Meta: w.meta, Analysis: &w.head}
 	w.buf = r.AppendJSON(w.buf[:0])
 	return os.WriteFile(filepath.Join(w.dir, fileSafe(t.Name)+".upload.json"), w.buf, 0o644)

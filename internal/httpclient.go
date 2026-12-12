@@ -44,8 +44,10 @@ var (
 // Fields open with Required or Optional and the constraint in brackets, as
 // lneto's configurations do.
 type HTTPClientConfig struct {
-	// Required [>=256] buffer holding a request as it is staged and written,
-	// then the response header and a window of its body.
+	// Required [>=256 and <=65535] buffer holding a request as it is staged
+	// and written, then the response header and a window of its body. The
+	// bound is httpraw's: a header buffer holds at most
+	// [httpraw.MaxKVBufferLen] bytes.
 	RawBuf []byte
 	// Optional [0: half of RawBuf; else >=64 and <=len(RawBuf)-64] bytes of
 	// RawBuf staging the request header. Its wire form is written to the rest.
@@ -135,6 +137,8 @@ func (c *HTTPClient) Configure(cfg HTTPClientConfig) {
 	switch {
 	case len(cfg.RawBuf) < 256:
 		panic("httpclient: RawBuf shorter than 256 bytes")
+	case len(cfg.RawBuf) > httpraw.MaxKVBufferLen:
+		panic("httpclient: RawBuf longer than httpraw.MaxKVBufferLen")
 	case lim < 64 || lim > len(cfg.RawBuf)-64:
 		panic("httpclient: RequestBufferLim leaves too little room on either side")
 	case cfg.NumHeaderKVCap <= 0:

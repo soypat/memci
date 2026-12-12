@@ -1,0 +1,13 @@
+[
+  {"name": "memci",
+   "build": "go build -o memci.elf .",
+   "elf": "memci.elf"},
+  {"name": "pico",
+   "build": "tinygo build -o tinygo-main.elf -target=pico ./testdata/tinygo-main",
+   "elf": "tinygo-main.elf",
+   "mem": true,
+   "membrowse": true,
+   "ld": "$TINYGOROOT/targets/rp2040.ld",
+   "defsym": ["__flash_size=2048K", "__num_stacks=2"],
+   "upload_artifacts": ["elf"]}
+]

@@ -1,9 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -39,13 +41,25 @@ func TestEndToEnd(t *testing.T) {
 		t.Skip("end to end test builds and benchmarks two checkouts")
 	}
 	cfg := fixtureConfig(t)
+	// A listed target rather than the -targets sugar, which cannot ask for a
+	// MemBrowse report or artifacts.
+	cfg.targets = ""
+	cfg.targetsJSON = `[{"name": "httpsrvfixture", "build": "go build -trimpath -buildvcs=false -o srv.elf .", "elf": "srv.elf",
+		"membrowse": true, "upload_artifacts": ["all"]}]`
+	cleanELFs(t, cfg, "srv.elf")
 	cfg.membrowseDir = t.TempDir()
+	cfg.artifactsDir = t.TempDir()
 
 	sections, growths, err := measure(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	checkMembrowseDir(t, cfg.membrowseDir, "httpsrvfixture", `"BenchmarkGreet allocs/op":{"value":2,"unit":"allocs/op"}`)
+	// The artifacts are the binaries measured and their diff.
+	arts := checkArtifacts(t, filepath.Join(cfg.artifactsDir, "httpsrvfixture"), "base-srv.elf", "head-srv.elf", "bindiff.json")
+	if !json.Valid(arts["bindiff.json"]) || string(arts["base-srv.elf"]) == string(arts["head-srv.elf"]) {
+		t.Error("artifacts are not the diff of two different builds")
+	}
 	if len(growths) != 1 || growths[0].target != "httpsrvfixture" {
 		t.Fatalf("growths = %v, want one httpsrvfixture entry", growths)
 	}
@@ -232,6 +246,98 @@ func TestJSONTargetsUnflaggedWorktree(t *testing.T) {
 	if len(growths) != 1 || growths[0].bytes != 0 {
 		t.Fatalf("growths = %v; same commit in a clone and a worktree must build identical", growths)
 	}
+}
+
+// TestEndToEndHeadOnly runs a build list the head extends: the target the
+// base's list lacks is built on the head alone, named in the report rather
+// than compared, and still reported to MemBrowse.
+func TestEndToEndHeadOnly(t *testing.T) {
+	if testing.Short() {
+		t.Skip("end to end test builds two checkouts")
+	}
+	cfg := fixtureConfig(t)
+	cfg.targets = ""
+	cfg.benchPattern = ""
+	// Copies, since each side gets a build list of its own.
+	cfg.baseDir, cfg.headDir = t.TempDir(), t.TempDir()
+	for dir, src := range map[string]string{cfg.baseDir: "testdata/httpsrv/base", cfg.headDir: "testdata/httpsrv/head"} {
+		if err := os.CopyFS(dir, os.DirFS(src)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const srv = `{"name": "srv", "build": "go build -o srv.elf .", "elf": "srv.elf", "upload_artifacts": ["all"]}`
+	writeFiles(t, cfg.baseDir, map[string]string{"memci.json": "[" + srv + "]"})
+	writeFiles(t, cfg.headDir, map[string]string{"memci.json": "[" + srv + `,
+		{"name": "fresh", "build": "go build -o fresh.elf .", "elf": "fresh.elf", "membrowse": true, "upload_artifacts": ["all"]}]`})
+	cfg.targetsJSON = "memci.json"
+	cfg.artifactsDir = t.TempDir()
+	cfg.membrowseDir = t.TempDir()
+	for _, dir := range []string{cfg.baseDir, cfg.headDir} {
+		for _, c := range [][]string{{"git", "init", "-q"}, {"git", "add", "."},
+			{"git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "fixture"}} {
+			if _, err := command(cfg, dir, c); err != nil {
+				t.Skip("git:", err)
+			}
+		}
+	}
+
+	sections, growths, err := measure(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(growths) != 1 || growths[0].target != "srv" || growths[0].bytes <= 0 {
+		t.Errorf("growths = %v, want srv alone, grown", growths)
+	}
+	var b strings.Builder
+	if err := render(&b, defaultMarker, "Report", "", sections); err != nil {
+		t.Fatal(err)
+	}
+	got := b.String()
+	t.Log("\n" + got)
+	if !strings.Contains(got, "New in `pr`'s build list, so not compared: `fresh`.") ||
+		!strings.Contains(got, "Binary size `srv` +") && !strings.Contains(got, "Binary size +") {
+		t.Errorf("report does not compare srv and name fresh:\n%s", got)
+	}
+	checkArtifacts(t, filepath.Join(cfg.artifactsDir, "srv"), "base-srv.elf", "head-srv.elf", "bindiff.json")
+	// Nothing on the base to keep or diff; the report is the head's in full.
+	checkArtifacts(t, filepath.Join(cfg.artifactsDir, "fresh"), "head-fresh.elf")
+	checkArtifacts(t, cfg.membrowseDir, "fresh.upload.json")
+	body, err := os.ReadFile(filepath.Join(cfg.membrowseDir, "fresh.upload.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var up struct {
+		Metadata struct {
+			Identical bool `json:"identical"`
+		} `json:"metadata"`
+		Analysis json.RawMessage `json:"memory_analysis"`
+	}
+	if err := json.Unmarshal(body, &up); err != nil || up.Metadata.Identical || len(up.Analysis) == 0 {
+		t.Errorf("fresh's upload body: %v %+v", err, up)
+	}
+}
+
+// checkArtifacts fails unless dir holds exactly the files named, and returns
+// their contents.
+func checkArtifacts(t *testing.T, dir string, names ...string) map[string][]byte {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	files := make(map[string][]byte)
+	for _, e := range entries {
+		got = append(got, e.Name())
+		if files[e.Name()], err = os.ReadFile(filepath.Join(dir, e.Name())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	slices.Sort(names)
+	if !slices.Equal(got, names) {
+		t.Errorf("%s holds %q, want %q", dir, got, names)
+	}
+	return files
 }
 
 func findBindiff(t *testing.T) string {

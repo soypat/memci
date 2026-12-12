@@ -22,6 +22,10 @@ type target struct {
 	// Firmware ships an image into scarce RAM; a host binary ships a file whose
 	// .bss is a virtual reservation nobody pays for.
 	Mem bool `json:"mem"`
+	// Membrowse has a MemBrowse upload body made for the target's head build,
+	// written to -membrowse-dir. LD and Defsym describe it, so they need it
+	// set.
+	Membrowse bool `json:"membrowse"`
 	// LD is the linker script whose MEMORY regions a MemBrowse report places
 	// sections in, relative to the checkout unless absolute. Environment
 	// variables are expanded, so a TinyGo target can name
@@ -31,6 +35,48 @@ type target struct {
 	// Defsym defines symbols the script expects from the linker command line,
 	// as --defsym does: "__flash_size=2048K".
 	Defsym []string `json:"defsym"`
+	// UploadArtifacts names the files of this target kept as workflow
+	// artifacts, copied to -artifacts-dir: "elf" for the base and head
+	// binaries, "bindiff" for bindiff's diff, or "all" for both.
+	UploadArtifacts []string `json:"upload_artifacts"`
+
+	artifacts artifactSet // UploadArtifacts, as parseTargets reads it.
+	// headOnly marks a target the base revision's build list does not have:
+	// it is built on the head alone, and there is nothing to compare.
+	headOnly bool
+}
+
+// artifactSet is the set of files upload_artifacts names.
+type artifactSet uint8
+
+const (
+	artifactELF     artifactSet = 1 << iota // elf
+	artifactBindiff                         // bindiff
+	artifactAll     = artifactELF | artifactBindiff
+)
+
+var artifactNames = [...]struct {
+	name string
+	set  artifactSet
+}{{"elf", artifactELF}, {"bindiff", artifactBindiff}, {"all", artifactAll}}
+
+// parseArtifacts reads t's upload_artifacts. A MemBrowse upload body is not
+// among them: the action keeps every one, in the report's artifact.
+func parseArtifacts(t target) (artifactSet, error) {
+	var set artifactSet
+	for _, name := range t.UploadArtifacts {
+		var a artifactSet
+		for _, n := range artifactNames {
+			if n.name == name {
+				a = n.set
+			}
+		}
+		if a == 0 {
+			return 0, fmt.Errorf("target %q: unknown upload_artifacts entry %q; want elf, bindiff or all", t.Name, name)
+		}
+		set |= a
+	}
+	return set, nil
 }
 
 // parseTargets decodes the -targets-json value. An action input can only ever
@@ -54,6 +100,14 @@ func parseTargets(raw string) ([]target, error) {
 		}
 		if out[i].Name == "" {
 			out[i].Name = defaultName(out[i].ELF)
+		}
+		t := &out[i]
+		if !t.Membrowse && (t.LD != "" || len(t.Defsym) > 0) {
+			return nil, fmt.Errorf("target %q: ld and defsym describe a MemBrowse report, which needs \"membrowse\": true", t.Name)
+		}
+		var err error
+		if t.artifacts, err = parseArtifacts(*t); err != nil {
+			return nil, err
 		}
 	}
 	if err := uniqueNames(out); err != nil {

@@ -143,8 +143,9 @@ exact and have no tolerance applied.
 
 ## Use it
 
-The measuring job runs PR code, so it gets no write permissions. A second,
-privileged workflow posts the report. This is the standard split for
+The measuring job runs PR code, so it gets no write permissions and no
+secrets. A second, privileged workflow posts the report and, if given a key,
+uploads [MemBrowse](#membrowse) reports. This is the standard split for
 `pull_request_target`-free commenting and is why there are two files.
 
 `.github/workflows/memci.yml`:
@@ -153,6 +154,10 @@ privileged workflow posts the report. This is the standard split for
 name: memci
 on:
   pull_request:
+    branches: [main]
+  # Optional: a push is compared with the tip it replaced, and is what records
+  # main's history at MemBrowse.
+  push:
     branches: [main]
 permissions: read-all
 jobs:
@@ -167,30 +172,34 @@ jobs:
           args: -targets ./cmd/...
 ```
 
-`.github/workflows/memci-comment.yml`:
+`.github/workflows/memci-publish.yml`:
 
 ```yaml
-name: memci comment
+name: memci publish
 on:
   workflow_run:
     workflows: [memci]
     types: [completed]
 permissions: read-all
 jobs:
-  comment:
-    if: github.event.workflow_run.event == 'pull_request'
+  publish:
     runs-on: ubuntu-latest
     permissions:
+      actions: read # Download the memci run's artifact.
       contents: read
       pull-requests: write
     steps:
-      - uses: soypat/memci/comment@v1
+      - uses: soypat/memci/publish@v1
         with:
           run-id: ${{ github.event.workflow_run.id }}
+          # Optional: upload MemBrowse reports.
+          membrowse-api-key: ${{ secrets.MEMBROWSE_API_KEY }}
 ```
 
-Drop the second file if the job summary is enough; the first one writes the
-report there either way.
+It comments on pull requests, those from forks included, and uploads runs of
+the repository's own branches only. Drop the second file if the job summary is
+enough; the first one writes the report there either way. memci/publish was
+called memci/comment before it uploaded.
 
 ### Action inputs
 
@@ -225,11 +234,11 @@ jobs:
       - uses: actions/setup-go@v6
         with: { go-version: "1.26" }
       # Needed only because a build command below names tinygo. Keep the two
-      # versions in step: TinyGo 0.42 builds with Go 1.25 through 1.27 and
+      # versions in step: TinyGo 0.45 builds with Go 1.26 and 1.27 and
       # refuses to run outside that window, in either direction.
-      - uses: acifani/setup-tinygo@v2
+      - uses: acifani/setup-tinygo@v3
         with:
-          tinygo-version: "0.42.0"
+          tinygo-version: "0.45.0"
       - uses: soypat/memci@v1
         with:
           args: -kind package -bench ./...
@@ -256,7 +265,36 @@ also lets a PR change what is measured in the same commit that needs it:
 The path resolves against the checkout under test. Watch for a blanket
 `*.json` in `.gitignore`; the file has to be committed to exist in CI.
 
-The comment workflow above is unchanged: the report is one artifact either way.
+A file is also read from the base checkout, and a target the base's copy does
+not list is built on the head alone: the report names it as new rather than
+comparing it, and its build failing on a base that never had it is no error.
+This is what lets the PR that adds a target, or the whole file, pass. An inline
+list has no base copy, so every target in it is built on both sides.
+
+The publish workflow above is unchanged: the report is one artifact either way.
+
+### Artifacts
+
+A target can keep files of its run in a second artifact, `memci-artifacts`,
+with a directory per target:
+
+```json
+{"name": "firmware",
+ "build": "tinygo build -o fw.elf -target=pico ./cmd/fw",
+ "elf": "fw.elf",
+ "upload_artifacts": ["elf", "bindiff"]}
+```
+
+| entry | files |
+|---|---|
+| `elf` | `base-fw.elf` and `head-fw.elf`, the binaries measured |
+| `bindiff` | `bindiff.json`, bindiff's diff of them |
+| `all` | both |
+
+A target new in the PR's build list has no base build, so only its head binary
+is kept.
+
+They are built from PR code, like the report: data to inspect, not to run.
 
 ## Run it locally
 
@@ -280,7 +318,10 @@ go run github.com/soypat/memci@latest -base /tmp/base -targets ./cmd/...
 | `-top` | `25` | Rows per table, largest changes first. |
 | `-fail-on-growth` | `-1` | Exit non-zero past this many bytes of growth, per target. |
 | `-bindiff` | `bindiff` | Command to run; may include arguments, e.g. `go run ./cmd/bindiff`. |
-| `-membrowse-dir` | | Also write [MemBrowse](#membrowse) upload bodies to this directory. |
+| `-membrowse-dir` | | Also write [MemBrowse](#membrowse) upload bodies to this directory. The action sets it. |
+| `-artifacts-dir` | | Copy the files each target's `upload_artifacts` names here, a directory per target. The action sets it. |
+| `-membrowse-upload` | | Send the bodies `-membrowse-dir` wrote to this directory to MemBrowse, and do nothing else. The key is read from `MEMBROWSE_API_KEY`. |
+| `-membrowse-url` | `https://api.membrowse.com` | MemBrowse origin for `-membrowse-upload`. |
 
 `-kind` is worth tuning to the binary. For firmware, `segment` is the flash
 footprint and `package` explains it. For host binaries much of the file is
@@ -296,18 +337,19 @@ go run github.com/soypat/memci@latest -base /tmp/base -targets ./cmd/... \
 
 ## MemBrowse
 
-With `-membrowse-dir DIR`, memci also writes the request bodies of a
-[MemBrowse](https://membrowse.com) upload for the head revision:
+A target with `"membrowse": true` gets a [MemBrowse](https://membrowse.com)
+report of its head build. memci writes the request bodies to
+`-membrowse-dir DIR`, the action puts them in the `memci-report` artifact
+beside the report, and [memci/publish uploads them](#uploading):
 
-- `<target>.upload.json` for each target: the memory regions, the sections
+- `<target>.upload.json` for each such target: the memory regions, the sections
   placed in them, every function and data object, and the program headers.
   Functions carry the source file and line the DWARF line table gives them. When the base is the
   head's parent and both builds have the same footprint, the report is marked
   `identical` and carries no analysis.
 - `metrics.json` with each benchmark's median `B/op` and `allocs/op`, attached
-  to the first target. More than 200 metrics spill into `metrics.2.json` and on.
-
-memci does not send them yet.
+  to the first such target. More than 200 metrics spill into `metrics.2.json`
+  and on.
 
 Regions come from the target's linker script, named by two more fields:
 
@@ -315,8 +357,9 @@ Regions come from the target's linker script, named by two more fields:
 {"name": "pico",
  "build": "tinygo build -o fw.elf -target=pico ./cmd/fw",
  "elf": "fw.elf",
+ "membrowse": true,
  "ld": "$TINYGOROOT/targets/rp2040.ld",
- "defsym": ["__flash_size=2048K"]}
+ "defsym": ["__flash_size=2048K", "__num_stacks=2"]}
 ```
 
 `ld` is relative to the checkout unless absolute, and environment variables in
@@ -324,3 +367,41 @@ it are expanded. An `INCLUDE` is looked for beside the script, in the directory
 above it (where TinyGo's `targets/` live) and in the checkout. `defsym` defines
 the symbols the script expects from the linker's command line. A target without
 `ld`, such as a host binary, gets regions inferred from its loadable segments.
+
+`setup-tinygo` does not set `TINYGOROOT`; a step before memci's can:
+
+```yaml
+      - run: echo "TINYGOROOT=$(tinygo env TINYGOROOT)" >> "$GITHUB_ENV"
+```
+
+memci's own [workflow](.github/workflows/memci.yml) does this to report
+[testdata/tinygo-main](testdata/tinygo-main), memci's core packages built for
+the Pico, from [.github/memci.json](.github/memci.json), and
+[memci-publish.yml](.github/workflows/memci-publish.yml) uploads it.
+
+### Uploading
+
+Add the project's MemBrowse API key as the repository secret
+`MEMBROWSE_API_KEY` and pass it to memci/publish as [above](#use-it). Each run of
+the memci workflow is then uploaded once it finishes: a push records its commit,
+and a pull request is filed under its head commit with its base as the parent,
+which is how MemBrowse compares one.
+
+The bodies come from a job that ran PR code, and the publish job holds the key,
+so:
+
+- The publish job never runs code from the run it publishes. It builds memci
+  from the action's own source, and memci reads the key from its environment
+  alone and never prints it.
+- A run from a fork is not uploaded: its pull request gets the comment only.
+  GitHub hands a `workflow_run` job secrets even when a fork started the run, so
+  memci/publish skips such runs and memci refuses them as well.
+- memci sends only the fields it writes itself, and files each body under the
+  commit, branch, repository and pull request GitHub's event names rather than
+  the ones the body claims.
+
+memci/publish builds memci with the runner's Go, which GitHub-hosted runners
+have. Outside GitHub Actions, `MEMBROWSE_API_KEY=… memci -membrowse-upload DIR`
+sends a directory's bodies as they are. Inside GitHub Actions memci uploads only
+from a `workflow_run` job, so a measuring job cannot be made to send the key
+along with what it measured.

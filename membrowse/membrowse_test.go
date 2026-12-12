@@ -809,6 +809,28 @@ func TestAllocs(t *testing.T) {
 	}
 }
 
+// BenchmarkAnalyze analyzes the blinky binary with its memory map into a
+// reused Analysis, as memci does for each target. memci's CI reports its
+// allocations, which should stay at zero, to MemBrowse as metrics.
+func BenchmarkAnalyze(b *testing.B) {
+	var sc xld.Script
+	parseScript(b, &sc, nrf52Script)
+	bin := bytes.NewReader(tinyboot(b, blinkyELF))
+	var bl Builder
+	var a Analysis
+	// The first pass grows the tables every later one reuses; b.Loop starts
+	// counting after it.
+	if err := bl.Analyze(&a, bin, &sc); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := bl.Analyze(&a, bin, &sc); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestLinesSkipped(t *testing.T) {
 	b := Builder{NoLines: true}
 	var a Analysis

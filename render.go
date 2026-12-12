@@ -47,6 +47,10 @@ type section struct {
 	// listed at the end of the breakdown so a reader scanning it for their binary
 	// can tell it was measured rather than forgotten.
 	unchanged []string
+	// notes are paragraphs shown after the tables, unfolded: things a reader
+	// would otherwise take for a missing measurement, like a target there was
+	// nothing to compare against.
+	notes []string
 }
 
 // reportTitle names the report and, when the name does not already say it, the
@@ -108,6 +112,9 @@ func (s section) render(b *strings.Builder) {
 	var body, folded strings.Builder
 	for _, t := range s.tables {
 		t.render(&body)
+	}
+	for _, n := range s.notes {
+		fmt.Fprintf(&body, "%s\n\n", n)
 	}
 	for _, t := range s.details {
 		t.render(&folded)

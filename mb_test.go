@@ -102,12 +102,32 @@ INCLUDE "targets/arm.ld"
 }
 
 func TestParseTargetsMembrowse(t *testing.T) {
-	got, err := parseTargets(`[{"build": "tinygo build -o fw.elf", "elf": "fw.elf", "ld": "targets/nrf52.ld", "defsym": ["_stack_size=4K"]}]`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got[0].LD != "targets/nrf52.ld" || len(got[0].Defsym) != 1 {
-		t.Errorf("%+v", got[0])
+	for _, c := range []struct {
+		fields    string // Added to a target with a build and an elf.
+		artifacts artifactSet
+		err       string // In the error; "" for none.
+	}{
+		{fields: `"membrowse": true, "ld": "targets/nrf52.ld", "defsym": ["_stack_size=4K"]`},
+		{fields: `"ld": "targets/nrf52.ld"`, err: `needs "membrowse": true`},
+		{fields: `"defsym": ["_stack_size=4K"]`, err: `needs "membrowse": true`},
+		{fields: `"upload_artifacts": []`},
+		{fields: `"upload_artifacts": ["elf", "elf"]`, artifacts: artifactELF},
+		{fields: `"upload_artifacts": ["bindiff", "elf"]`, artifacts: artifactELF | artifactBindiff},
+		{fields: `"upload_artifacts": ["all", "elf"]`, artifacts: artifactAll},
+		// The upload body always rides in the report's artifact.
+		{fields: `"membrowse": true, "upload_artifacts": ["membrowse"]`, err: `unknown upload_artifacts entry "membrowse"`},
+		{fields: `"upload_artifacts": ["ram"]`, err: `unknown upload_artifacts entry "ram"`},
+		{fields: `"upload_artifacts": "elf"`, err: "cannot unmarshal"},
+	} {
+		got, err := parseTargets(`[{"build": "tinygo build -o fw.elf", "elf": "fw.elf", ` + c.fields + `}]`)
+		switch {
+		case c.err == "" && err != nil:
+			t.Errorf("%s: %v", c.fields, err)
+		case c.err != "" && (err == nil || !strings.Contains(err.Error(), c.err)):
+			t.Errorf("%s: error %v, want one saying %q", c.fields, err, c.err)
+		case err == nil && got[0].artifacts != c.artifacts:
+			t.Errorf("%s: artifacts %b, want %b", c.fields, got[0].artifacts, c.artifacts)
+		}
 	}
 }
 

@@ -18,6 +18,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/soypat/lneto/http/httpraw"
 )
 
 // reply is what rawServer answers one request with.
@@ -512,4 +514,22 @@ func TestHTTPClientAllocs(t *testing.T) {
 	if srv.accepts.Load() != 1 {
 		t.Errorf("%d connections", srv.accepts.Load())
 	}
+}
+
+// TestHTTPClientLargestBuffer verifies the largest buffer Configure takes
+// serves a request, and a larger one is refused up front rather than failing
+// every response.
+func TestHTTPClientLargestBuffer(t *testing.T) {
+	srv := newRawServer(t, reply{resp: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"})
+	c := newClient(t, srv.origin(), httpraw.MaxKVBufferLen)
+	if status, body := do(t, c, "GET", "/", nil); status != 200 || body != "ok" {
+		t.Fatalf("%d %q", status, body)
+	}
+	defer func() {
+		if recover() == nil {
+			t.Error("Configure took a buffer longer than httpraw.MaxKVBufferLen")
+		}
+	}()
+	var big HTTPClient
+	big.Configure(HTTPClientConfig{RawBuf: make([]byte, httpraw.MaxKVBufferLen+1), NumHeaderKVCap: 4})
 }

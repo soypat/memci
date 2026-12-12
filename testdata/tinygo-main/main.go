@@ -1,0 +1,184 @@
+// Command tinygo-main is firmware built from memci's core packages. It
+// analyzes an ELF image it writes itself, as memci analyzes a target's build,
+// checks the analysis against what it wrote, and encodes the MemBrowse
+// requests memci would send. memci's CI builds it for the Raspberry Pi Pico
+// and reports that build to MemBrowse, so the footprint of memci's core on a
+// microcontroller is tracked commit by commit.
+//
+// It needs no hardware: go run ./testdata/tinygo-main runs the same checks on
+// the host. It prints PASS, or FAIL and why.
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/soypat/memci/membrowse"
+	"github.com/soypat/tinyboot/build"
+	"github.com/soypat/tinyboot/build/xld"
+	"github.com/soypat/tinyboot/build/xobj"
+)
+
+// script is the memory map of TinyGo's targets/rp2040.ld, whose flash size
+// comes from the linker command line as --defsym=__flash_size=2048K.
+const script = `
+MEMORY
+{
+    /* Reserve exactly 256 bytes at start of flash for second stage bootloader */
+    BOOT2_TEXT (rx) : ORIGIN = 0x10000000, LENGTH = 256
+    FLASH_TEXT (rx) : ORIGIN = 0x10000000 + 256, LENGTH = __flash_size - 256
+    RAM (rwx)       : ORIGIN = 0x20000000, LENGTH = 256k
+}
+
+_stack_size = 2K;
+`
+
+const flashSize = 2048 << 10
+
+func main() {
+	if err := run(os.Stdout); err != nil {
+		os.Stdout.WriteString("FAIL: " + err.Error() + "\n")
+		os.Exit(1)
+	}
+}
+
+// checker keeps the first failed check.
+type checker struct{ err error }
+
+func (c *checker) check(ok bool, what string) {
+	if !ok && c.err == nil {
+		c.err = errors.New(what)
+	}
+}
+
+func run(w io.Writer) error {
+	var sc xld.Script
+	sc.Reset(nil)
+	if err := sc.Defsym("__flash_size=2048K"); err != nil {
+		return err
+	}
+	if err := sc.Parse(strings.NewReader(script)); err != nil {
+		return err
+	}
+	if err := sc.Resolve(); err != nil {
+		return err
+	}
+	bin := appendELF(nil)
+	var b membrowse.Builder
+	var a membrowse.Analysis
+	for range 2 { // The second pass reuses every table the first grew.
+		if err := b.Analyze(&a, bytes.NewReader(bin), &sc); err != nil {
+			return err
+		}
+	}
+
+	var c checker
+	c.check(errors.Is(b.LinesErr(), build.ErrNoDebugLine), "a binary without DWARF reports no line table")
+	c.check(a.Format == xobj.FormatELF && a.Entry == entry, "format or entry point")
+
+	boot2 := int32(sc.RegionIndex([]byte("BOOT2_TEXT")))
+	flash := int32(sc.RegionIndex([]byte("FLASH_TEXT")))
+	ram := int32(sc.RegionIndex([]byte("RAM")))
+	c.check(len(a.Regions) == 3 && boot2 >= 0 && flash >= 0 && ram >= 0, "regions")
+	if c.err != nil {
+		return c.err
+	}
+	for i := range a.Regions {
+		r := &a.Regions[i]
+		c.check(!r.Inferred && bytes.Equal(a.Bytes(r.Name), sc.RegionName(i)), "region declared by the script")
+	}
+	c.check(a.Regions[flash].Origin == 0x10000100 && a.Regions[flash].Length == flashSize-256, "FLASH_TEXT evaluated")
+
+	// Each section in the region its address is in; .data also in flash,
+	// where its initial value is loaded from.
+	sections := [...]struct {
+		name               string
+		addr, size, lma    uint64
+		kind               string
+		region, loadRegion int32
+	}{
+		{".text", textAddr, textSize, textAddr, "code", flash, -1},
+		{".data", dataAddr, dataSize, dataLMA, "data", ram, flash},
+		{".bss", bssAddr, bssSize, bssAddr, "data", ram, -1},
+	}
+	c.check(len(a.Sections) == len(sections), "loaded sections")
+	if c.err != nil {
+		return c.err
+	}
+	for i, want := range sections {
+		s := &a.Sections[i]
+		c.check(string(a.Bytes(s.Name)) == want.name && s.Addr == want.addr && s.MemSize == want.size &&
+			s.LMA == want.lma && s.Kind() == want.kind && s.Region == want.region && s.LoadRegion == want.loadRegion,
+			"section "+want.name)
+	}
+	c.check(a.Regions[boot2].Used == 0, "BOOT2_TEXT used")
+	c.check(a.Regions[flash].Used == textSize+dataSize, "FLASH_TEXT used")
+	c.check(a.Regions[ram].Used == dataSize+bssSize, "RAM used")
+
+	c.check(len(a.Symbols) == len(symbols), "symbols")
+	if c.err != nil {
+		return c.err
+	}
+	for i, want := range symbols {
+		s := &a.Symbols[i]
+		bind := xobj.BindLocal
+		if want.global {
+			bind = xobj.BindGlobal
+		}
+		c.check(string(a.Bytes(s.Name)) == want.name && s.Addr == want.addr && s.Size == uint64(want.size) &&
+			s.Func == want.fn && s.Bind == bind && string(a.Bytes(a.Sections[s.Sec].Name)) == want.sectionStr,
+			"symbol "+want.name)
+	}
+
+	// The requests memci sends for this build.
+	commit, err := membrowse.ParseHash("0123456789abcdef0123456789abcdef01234567")
+	c.check(err == nil, "parsing a commit hash")
+	meta := membrowse.Metadata{Target: "pico", Git: membrowse.Git{Commit: commit, Message: "firmware"}}
+	meta.Git.Ancestry.Push(commit)
+	r := membrowse.Report{Meta: meta, Analysis: &a}
+	upload := r.AppendJSON(nil)
+	c.check(json.Valid(upload) && bytes.Contains(upload, []byte(`"reset_handler"`)), "upload body")
+
+	var m membrowse.MetricsRequest
+	m.Reset("pico", commit)
+	c.check(m.Add("upload body", "B", float64(len(upload))) == nil, "metric")
+	c.check(m.Add("symbols", "", float64(len(a.Symbols))) == nil, "metric")
+	c.check(m.Add("symbols", "", 0) == membrowse.ErrDuplicateMetric, "duplicate metric")
+	metrics := m.AppendJSON(nil)
+	c.check(json.Valid(metrics), "metrics body")
+
+	var resp membrowse.Response[membrowse.UploadResult]
+	err = membrowse.DecodeResponse([]byte(`{"success": true, "message": "uploaded", "data": {
+		"project_id": "p", "comparison_url": "https://membrowse.com/c",
+		"alerts": {"budgets": [{"budget_name": "flash", "exceeded_regions": ["FLASH_TEXT"],
+			"exceeded_by": {"FLASH_TEXT": 12}}]}}}`), &resp)
+	c.check(err == nil && resp.Success && resp.Data.Alerts.Exceeded() &&
+		resp.Data.Alerts.Budgets[0].ExceededBy["FLASH_TEXT"] == 12, "decoding an upload response")
+	if c.err != nil {
+		return c.err
+	}
+
+	out := append([]byte(nil), "PASS\n"...)
+	for i := range a.Regions {
+		rg := &a.Regions[i]
+		out = append(out, "  "...)
+		out = append(out, a.Bytes(rg.Name)...)
+		out = append(out, ' ')
+		out = strconv.AppendUint(out, rg.Used, 10)
+		out = append(out, '/')
+		out = strconv.AppendUint(out, rg.Length, 10)
+		out = append(out, " bytes\n"...)
+	}
+	out = append(out, "  upload body "...)
+	out = strconv.AppendInt(out, int64(len(upload)), 10)
+	out = append(out, " bytes, metrics body "...)
+	out = strconv.AppendInt(out, int64(len(metrics)), 10)
+	out = append(out, " bytes\n"...)
+	_, err = w.Write(out)
+	return err
+}

@@ -1,17 +1,29 @@
-name: memci comment
-description: Post a memci report to its pull request, updating the previous comment in place.
+name: memci publish
+description: Post a memci report to its pull request, and upload the run's MemBrowse reports.
 
 # Runs from a workflow_run trigger in the base repo's context, where the token
-# can write. It never checks out or executes PR code; it only consumes the
-# report artifact as inert data.
+# can write and secrets are available, even when a fork's pull request started
+# the measuring run. So it never checks out or executes code from that run: what
+# the run uploaded is untrusted data.
+#   - The comment is checked to look like a memci report and to be small before
+#     it is posted. Pull requests from forks get it too.
+#   - MemBrowse reports are sent by memci built from this action's own source.
+#     Runs from forks are skipped here and refused by memci, and memci files
+#     each report under the commit, branch and pull request GitHub's event
+#     names, not the ones the report claims.
 
 inputs:
   run-id:
     description: The workflow run that produced the report.
     required: true
   token:
-    description: Token with pull-requests write permission.
+    description: Token with pull-requests write and actions read permission.
     default: ${{ github.token }}
+  membrowse-api-key:
+    description: |
+      MemBrowse API key, such as secrets.MEMBROWSE_API_KEY. Empty skips the
+      upload. Runs from forks are never uploaded.
+    default: ""
 
 runs:
   using: composite
@@ -23,7 +35,8 @@ runs:
         run-id: ${{ inputs.run-id }}
         github-token: ${{ inputs.token }}
 
-    - shell: bash
+    - if: github.event.workflow_run.event == 'pull_request'
+      shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
         REPO: ${{ github.repository }}
@@ -60,3 +73,18 @@ runs:
           jq -n --rawfile body "$report" '{body: $body}' |
             gh api --method POST "repos/${REPO}/issues/${pr}/comments" --input -
         fi
+
+    # The key reaches only memci, which reads it from its environment. Expression
+    # string comparison ignores case, as GitHub's repository names do.
+    - if: inputs.membrowse-api-key != '' && github.event.workflow_run.head_repository.full_name == github.repository
+      shell: bash
+      env:
+        MEMBROWSE_API_KEY: ${{ inputs.membrowse-api-key }}
+      run: |
+        set -euo pipefail
+        dir="${RUNNER_TEMP}/memci/memci-membrowse"
+        [ -d "$dir" ] || { echo "No MemBrowse reports in this run; nothing to upload."; exit 0; }
+        # memci from this action's source, so the tool and the action version
+        # cannot drift apart, built without the key in its environment.
+        (cd "${GITHUB_ACTION_PATH}/.." && env -u MEMBROWSE_API_KEY go build -o "${RUNNER_TEMP}/memci-publish" .)
+        "${RUNNER_TEMP}/memci-publish" -membrowse-upload "$dir"
