@@ -12,38 +12,92 @@ import (
 	"github.com/soypat/tinyboot/build/xld"
 )
 
+// writeFiles writes each file under dir, at its slash-separated name.
+func writeFiles(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	for name, data := range files {
+		p := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestLoadScript(t *testing.T) {
-	t.Setenv("MEMCI_TEST_LD", "membrowse/testdata")
+	// TinyGo's layout: a target includes another as "targets/<name>.ld",
+	// relative to the directory above both.
+	tinygo := t.TempDir()
+	writeFiles(t, tinygo, map[string]string{
+		"targets/nrf52.ld": `
+MEMORY
+{
+    FLASH_TEXT (rw) : ORIGIN = 0x00000000, LENGTH = 512K /* .text */
+    RAM (xrw)       : ORIGIN = 0x20000000, LENGTH = 64K
+}
+_stack_size = 2K;
+INCLUDE "targets/arm.ld"
+`,
+		"targets/arm.ld": `_heap_end = ORIGIN(RAM) + LENGTH(RAM);`,
+	})
+	t.Setenv("MEMCI_TEST_LD", tinygo)
 	var sc xld.Script
-	for _, ld := range []string{
-		"membrowse/testdata/targets/nrf52.ld",
-		"$MEMCI_TEST_LD/targets/nrf52.ld",
+	for _, c := range []struct{ ld, dir string }{
+		{"targets/nrf52.ld", tinygo},
+		{"$MEMCI_TEST_LD/targets/nrf52.ld", t.TempDir()},
+		{filepath.Join(tinygo, "targets", "nrf52.ld"), t.TempDir()},
 	} {
-		// nrf52.ld includes "targets/arm.ld", relative to the directory above
-		// it, as TinyGo's targets do.
-		if err := loadScript(&sc, target{LD: ld}, "."); err != nil {
-			t.Fatal(ld, err)
+		if err := loadScript(&sc, target{LD: c.ld}, c.dir); err != nil {
+			t.Fatal(c.ld, err)
 		}
 		if sc.NumRegions() != 2 || sc.NumIncludes() != 1 {
-			t.Fatalf("%s: %d regions, %d includes", ld, sc.NumRegions(), sc.NumIncludes())
+			t.Fatalf("%s: %d regions, %d includes", c.ld, sc.NumRegions(), sc.NumIncludes())
 		}
 		if r := sc.Region(sc.RegionIndex([]byte("RAM"))); r.Origin != 0x20000000 || r.Length != 64<<10 {
-			t.Errorf("RAM %+v", r)
+			t.Errorf("%s: RAM %+v", c.ld, r)
+		}
+		// Only the included script defines it.
+		if v, err := sc.Symbol("_heap_end"); err != nil || v != 0x20010000 {
+			t.Errorf("%s: _heap_end %#x, %v", c.ld, v, err)
 		}
 	}
-	if err := loadScript(&sc, target{LD: "missing.ld"}, "."); !os.IsNotExist(err) {
+	if err := loadScript(&sc, target{LD: "missing.ld"}, tinygo); !os.IsNotExist(err) {
 		t.Errorf("missing script: %v", err)
 	}
-	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "fw.ld"), []byte(`MEMORY { FLASH (rx) : ORIGIN = 0x10000000, LENGTH = __flash_size }`), 0o644)
-	if err := loadScript(&sc, target{LD: "fw.ld"}, dir); err == nil {
-		t.Error("undefined symbol resolved")
-	}
-	if err := loadScript(&sc, target{LD: "fw.ld", Defsym: []string{"__flash_size=2048K"}}, dir); err != nil {
-		t.Fatal(err)
-	}
-	if r := sc.Region(0); r.Length != 2<<20 {
-		t.Errorf("FLASH %+v", r)
+
+	// An include found beside the script, one found only in the checkout,
+	// and one found nowhere, which is left out.
+	checkout := t.TempDir()
+	writeFiles(t, checkout, map[string]string{
+		"fw/board/fw.ld":     "INCLUDE \"memory.ld\"\nINCLUDE \"ld/flash.ld\"\n",
+		"fw/board/memory.ld": `MEMORY { FLASH (rx) : ORIGIN = 0x10000000, LENGTH = __flash_size }`,
+		"fw/board/bare.ld":   "INCLUDE \"memory.ld\"\nINCLUDE \"missing.ld\"\n",
+		"ld/flash.ld":        `__flash_size = 1M;`,
+	})
+	for _, c := range []struct {
+		ld     string
+		defsym []string
+		length uint64 // 0: resolving fails.
+	}{
+		{"fw/board/fw.ld", nil, 1 << 20},
+		{"fw/board/bare.ld", nil, 0},
+		{"fw/board/bare.ld", []string{"__flash_size=2048K"}, 2 << 20},
+	} {
+		err := loadScript(&sc, target{LD: c.ld, Defsym: c.defsym}, checkout)
+		if c.length == 0 {
+			if err == nil {
+				t.Errorf("%s: undefined symbol resolved", c.ld)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(c.ld, err)
+		}
+		if r := sc.Region(0); sc.NumRegions() != 1 || r.Origin != 0x10000000 || r.Length != c.length {
+			t.Errorf("%s %v: %d regions, FLASH %+v", c.ld, c.defsym, sc.NumRegions(), r)
+		}
 	}
 }
 
