@@ -8,3 +8,5 @@ github.com/soypat/lneto v0.4.1-0.20261212041412-549c57a2e184 h1:zLgAMWs533+owq6y
 github.com/soypat/lneto v0.4.1-0.20261212041412-549c57a2e184/go.mod h1:Be5PjwoYukvHFiUXxpYi8+ppH2F/gw/vjGBvFdv+Ti8=
 github.com/soypat/tinyboot v0.0.0-20261212034335-23ec83f75b7d h1:pAtOGXccA+3xLCU6gHRK9RhQtqibDGAJz/OKWwABrys=
 github.com/soypat/tinyboot v0.0.0-20261212034335-23ec83f75b7d/go.mod h1:eiSOAYBFCJePVIW1L2U2EuAIl0gqe1I4Ao3jC4UrWKU=
+github.com/soypat/tinyboot v0.0.0-20261212184358-fbc7b9e3c3e7 h1:RytuR0aotC/UmACKMUPb2zHFyzPOYn/9rCRsP2sRPUs=
+github.com/soypat/tinyboot v0.0.0-20261212184358-fbc7b9e3c3e7/go.mod h1:eiSOAYBFCJePVIW1L2U2EuAIl0gqe1I4Ao3jC4UrWKU=
