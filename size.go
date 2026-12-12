@@ -1,9 +1,10 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/soypat/memci/internal/jsonx"
 )
 
 // bindiffReport is the subset of bindiff's `-json diff` output that memci
@@ -53,7 +54,7 @@ func (e bindiffEntry) displayName() string {
 // the report obey exactly one rule about what is worth showing.
 func sizeRows(target string, raw []byte) ([]Row, bindiffSummary, error) {
 	var rep bindiffReport
-	if err := json.Unmarshal(raw, &rep); err != nil {
+	if err := jsonx.Decode(raw, &rep, 0); err != nil {
 		return nil, bindiffSummary{}, fmt.Errorf("decoding bindiff output for %s: %w", target, err)
 	}
 	if rep.Mode != "diff" {

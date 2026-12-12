@@ -1,0 +1,30 @@
+name: memci publish
+
+# Runs in the base repo's context with a write token and the MemBrowse key,
+# after the untrusted memci workflow finishes, for pull requests and pushes to
+# main alike. It checks out the default branch only, never the code the memci
+# run measured, and treats that run's artifacts as inert data.
+
+on:
+  workflow_run:
+    workflows: [memci]
+    types: [completed]
+
+permissions: read-all
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    steps:
+      # The default branch: ./publish below is the action as main has it.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./publish
+        with:
+          run-id: ${{ github.event.workflow_run.id }}
+          membrowse-api-key: ${{ secrets.MEMBROWSE_API_KEY }}

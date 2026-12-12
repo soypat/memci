@@ -1,0 +1,12 @@
+github.com/soypat/archive v0.0.0-20260901132919-feccf583f5d8 h1:erfTPGmNgcBk4LWDGyzFa8SgkJRv844mf9PtrnGbA0U=
+github.com/soypat/archive v0.0.0-20260901132919-feccf583f5d8/go.mod h1:bmojNigH+o11aZMzOkYeAjCoazvAlHydiULrm5wJy+Q=
+github.com/soypat/lexorg v0.1.2 h1:WaJHXfL0r8QoGMbL31JppgDjgqv9rDu/cVQwEXTD0Dw=
+github.com/soypat/lexorg v0.1.2/go.mod h1:iK2sgPdrDdmLyjzPosyl5bPEaF7w/MI9kaDpqLVyxJk=
+github.com/soypat/lneto v0.4.1-0.20261212035847-6638c8f1d88d h1:gYiHntgJcKtR9MK+O59adNP9KkI1XXbs0w6Ge63c37A=
+github.com/soypat/lneto v0.4.1-0.20261212035847-6638c8f1d88d/go.mod h1:Be5PjwoYukvHFiUXxpYi8+ppH2F/gw/vjGBvFdv+Ti8=
+github.com/soypat/lneto v0.4.1-0.20261212041412-549c57a2e184 h1:zLgAMWs533+owq6y2gUUYQdVsoXDlwAdxlxayRHPAEs=
+github.com/soypat/lneto v0.4.1-0.20261212041412-549c57a2e184/go.mod h1:Be5PjwoYukvHFiUXxpYi8+ppH2F/gw/vjGBvFdv+Ti8=
+github.com/soypat/tinyboot v0.0.0-20261212034335-23ec83f75b7d h1:pAtOGXccA+3xLCU6gHRK9RhQtqibDGAJz/OKWwABrys=
+github.com/soypat/tinyboot v0.0.0-20261212034335-23ec83f75b7d/go.mod h1:eiSOAYBFCJePVIW1L2U2EuAIl0gqe1I4Ao3jC4UrWKU=
+github.com/soypat/tinyboot v0.0.0-20261212184358-fbc7b9e3c3e7 h1:RytuR0aotC/UmACKMUPb2zHFyzPOYn/9rCRsP2sRPUs=
+github.com/soypat/tinyboot v0.0.0-20261212184358-fbc7b9e3c3e7/go.mod h1:eiSOAYBFCJePVIW1L2U2EuAIl0gqe1I4Ao3jC4UrWKU=

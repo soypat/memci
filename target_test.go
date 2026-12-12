@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -77,28 +78,74 @@ func TestLoadBuilds(t *testing.T) {
 
 	// A path is resolved against the head checkout, so the build list travels
 	// with the code rather than living only in the workflow.
-	got, err := loadBuilds(config{headDir: dir, targetsJSON: "memci.json"})
+	got, file, err := loadBuilds(config{headDir: dir, targetsJSON: "memci.json"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != list {
-		t.Errorf("file contents = %q, want %q", got, list)
+	if got != list || file != "memci.json" {
+		t.Errorf("file %q contents = %q, want %q", file, got, list)
 	}
 
 	// An inline document is used as it stands, even though a build command in
 	// it may well end in .json.
 	inline := `[{"build": "go build -o x .", "elf": "x", "name": "x.json"}]`
-	got, err = loadBuilds(config{headDir: dir, targetsJSON: inline})
+	got, file, err = loadBuilds(config{headDir: dir, targetsJSON: inline})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != inline {
-		t.Errorf("inline JSON was not passed through: %q", got)
+	if got != inline || file != "" {
+		t.Errorf("inline JSON was not passed through: %q, file %q", got, file)
+	}
+}
+
+// TestTargetsForBaseList checks a build list file is held against the base's
+// copy of it: a target the base does not list is built on the head alone.
+func TestTargetsForBaseList(t *testing.T) {
+	const head = `[{"name": "a", "build": "go build -o a.elf .", "elf": "a.elf"},
+		{"build": "go build -o b.elf .", "elf": "b.elf"}]`
+	for _, c := range []struct {
+		name     string
+		base     string // The base's memci.json; "" for none.
+		spec     string // -targets-json; default memci.json.
+		headOnly []string
+	}{
+		{name: "both listed", base: head},
+		// Names come from the elf as on the head, and a field this memci does
+		// not know is no reason to give up on the base's list.
+		{name: "default name", base: `[{"name": "a", "elf": "x"}, {"elf": "out/b.bin", "future": 1}]`},
+		{name: "added on head", base: `[{"name": "a", "build": "x", "elf": "a.elf"}]`, headOnly: []string{"b"}},
+		{name: "list added on head", headOnly: []string{"a", "b"}},
+		{name: "unreadable base list", base: `{"not": "a list"}`},
+		{name: "inline list", base: `[]`, spec: head},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cfg := config{headDir: t.TempDir(), baseDir: t.TempDir(), baseRef: "main", targetsJSON: c.spec}
+			if cfg.targetsJSON == "" {
+				cfg.targetsJSON = "memci.json"
+			}
+			writeFiles(t, cfg.headDir, map[string]string{"memci.json": head})
+			if c.base != "" {
+				writeFiles(t, cfg.baseDir, map[string]string{"memci.json": c.base})
+			}
+			got, err := targetsFor(cfg, t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var headOnly []string
+			for _, tg := range got {
+				if tg.headOnly {
+					headOnly = append(headOnly, tg.Name)
+				}
+			}
+			if len(got) != 2 || !slices.Equal(headOnly, c.headOnly) {
+				t.Errorf("%d targets, head only %q, want 2 and %q", len(got), headOnly, c.headOnly)
+			}
+		})
 	}
 }
 
 func TestLoadBuildsMissingFile(t *testing.T) {
-	_, err := loadBuilds(config{headDir: t.TempDir(), targetsJSON: "nope.json"})
+	_, _, err := loadBuilds(config{headDir: t.TempDir(), targetsJSON: "nope.json"})
 	if err == nil {
 		t.Fatal("a missing build list was accepted")
 	}

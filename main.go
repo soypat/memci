@@ -20,11 +20,16 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+
+	"github.com/soypat/memci/internal/jsonx"
+	"github.com/soypat/memci/membrowse"
 )
 
 // marker is the default HTML comment embedded in the report so a PR commenter
@@ -49,6 +54,10 @@ type config struct {
 	title            string
 	marker           string
 	out              string
+	membrowseDir     string
+	artifactsDir     string
+	membrowseUpload  string
+	membrowseURL     string
 	verbose          bool
 }
 
@@ -70,7 +79,7 @@ func run() error {
 	flag.StringVar(&cfg.benchtime, "benchtime", "1000x", "Benchmark -benchtime. A fixed iteration count keeps B/op comparable between revisions.")
 	flag.StringVar(&cfg.testTimeout, "timeout", "20m", "Benchmark -timeout.")
 	flag.StringVar(&cfg.targets, "targets", "", "Comma separated package patterns to build with the host toolchain and size-profile.")
-	flag.StringVar(&cfg.targetsJSON, "targets-json", "", "JSON array of builds to size-profile, or the path of a .json file holding one. Each entry has build, elf and optionally name and mem.")
+	flag.StringVar(&cfg.targetsJSON, "targets-json", "", "JSON array of builds to size-profile, or the path of a .json file holding one. Each entry has build, elf and optionally name, mem, membrowse, ld, defsym and upload_artifacts.")
 	flag.StringVar(&cfg.kind, "kind", "package", "bindiff granularity for the size tables: segment, section, symbol, package, file or line.")
 	flag.StringVar(&cfg.bindiff, "bindiff", "bindiff", "bindiff command, run from the head directory. May include arguments, e.g. \"go run ./cmd/bindiff\".")
 	flag.Float64Var(&cfg.tolBytes, "tol-bytes", 8, "Ignore B/op changes smaller than this many bytes. Allocation counts and binary sizes are always exact.")
@@ -80,8 +89,16 @@ func run() error {
 	flag.StringVar(&cfg.title, "title", "", "Report heading. The default names the two revisions being compared.")
 	flag.StringVar(&cfg.marker, "marker", defaultMarker, "HTML marker embedded in the report so a commenter can update in place.")
 	flag.StringVar(&cfg.out, "o", "", "Write the report here instead of stdout.")
+	flag.StringVar(&cfg.membrowseDir, "membrowse-dir", "", "Write MemBrowse upload bodies here: <target>.upload.json per membrowse target and metrics.json for benchmarks.")
+	flag.StringVar(&cfg.artifactsDir, "artifacts-dir", "", "Copy the files each target's upload_artifacts names here, in a directory per target.")
+	flag.StringVar(&cfg.membrowseUpload, "membrowse-upload", "", "Send the MemBrowse bodies in this directory, which -membrowse-dir wrote, to the portal, and do nothing else. The API key is read from MEMBROWSE_API_KEY. In GitHub Actions only a workflow_run job may, as memci/publish does.")
+	flag.StringVar(&cfg.membrowseURL, "membrowse-url", membrowse.DefaultBaseURL, "MemBrowse portal origin for -membrowse-upload.")
 	flag.BoolVar(&cfg.verbose, "v", false, "Log each command as it runs.")
 	flag.Parse()
+
+	if cfg.membrowseUpload != "" {
+		return publish(cfg, os.Stdout)
+	}
 
 	if cfg.baseDir == "" {
 		flag.Usage()
@@ -131,20 +148,29 @@ type growth struct {
 // measure runs both halves and returns the report sections along with each
 // target's binary growth.
 func measure(cfg config) (sections []section, growths []growth, err error) {
+	var targets []target
+	var dir string
 	if cfg.targets != "" || cfg.targetsJSON != "" {
 		// The sugar builds into this directory, and every target's base binary
 		// is stashed here before the head build overwrites it.
-		dir, err := os.MkdirTemp("", "memci")
-		if err != nil {
+		if dir, err = os.MkdirTemp("", "memci"); err != nil {
 			return nil, nil, err
 		}
 		defer os.RemoveAll(dir)
-
-		targets, err := targetsFor(cfg, dir)
-		if err != nil {
+		if targets, err = targetsFor(cfg, dir); err != nil {
 			return nil, nil, err
 		}
-		s, g, err := measureSize(cfg, targets, dir)
+	}
+	// Upload bodies are made for the targets asking for one. The action always
+	// passes -membrowse-dir, so a run with none of them reads no git metadata.
+	var mb *mbWriter
+	if cfg.membrowseDir != "" && slices.ContainsFunc(targets, func(t target) bool { return t.Membrowse }) {
+		if mb, err = newMBWriter(cfg); err != nil {
+			return nil, nil, err
+		}
+	}
+	if len(targets) > 0 {
+		s, g, err := measureSize(cfg, targets, dir, mb)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -152,7 +178,7 @@ func measure(cfg config) (sections []section, growths []growth, err error) {
 		growths = g
 	}
 	if cfg.benchPattern != "" {
-		s, err := measureBench(cfg)
+		s, err := measureBench(cfg, mb)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -173,7 +199,7 @@ func targetsFor(cfg config, outDir string) ([]target, error) {
 		out = append(out, sugar...)
 	}
 	if cfg.targetsJSON != "" {
-		raw, err := loadBuilds(cfg)
+		raw, file, err := loadBuilds(cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -181,21 +207,29 @@ func targetsFor(cfg config, outDir string) ([]target, error) {
 		if err != nil {
 			return nil, err
 		}
+		if file != "" {
+			if names, ok := baseTargetNames(cfg, file); ok {
+				for i := range explicit {
+					explicit[i].headOnly = !names[explicit[i].Name]
+				}
+			}
+		}
 		out = append(out, explicit...)
 	}
 	return out, uniqueNames(out)
 }
 
 // loadBuilds returns the build list JSON, read from a file when -targets-json
-// names one rather than carrying the document inline.
+// names one rather than carrying the document inline, and that file's path as
+// given, or "" for an inline list.
 //
 // The path resolves against the head checkout, so the list travels with the
 // code: a PR that adds a command adds its target in the same commit, and both
 // revisions are then built the way that PR asks for.
-func loadBuilds(cfg config) (string, error) {
+func loadBuilds(cfg config) (raw, file string, err error) {
 	spec := strings.TrimSpace(cfg.targetsJSON)
 	if strings.HasPrefix(spec, "[") || !strings.HasSuffix(spec, ".json") {
-		return spec, nil
+		return spec, "", nil
 	}
 	path := spec
 	if !filepath.IsAbs(path) {
@@ -203,13 +237,52 @@ func loadBuilds(cfg config) (string, error) {
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return "", fmt.Errorf("reading the build list: %w", err)
+		return "", "", fmt.Errorf("reading the build list: %w", err)
 	}
-	return string(b), nil
+	return string(b), spec, nil
+}
+
+// baseTargetNames returns the names of the targets the base checkout's copy
+// of the build list file has. A target the head adds is then built on the
+// head alone: the base has no reason to build it, and its build failing there
+// is no fault of the change. A base without the file has no targets, as when
+// a PR introduces the list. ok is false when the base's list cannot say --
+// a path outside the checkout, or a file that does not read -- and every
+// target is built on both sides.
+//
+// Only names are read, and leniently, since the base may predate a field.
+func baseTargetNames(cfg config, file string) (names map[string]bool, ok bool) {
+	if filepath.IsAbs(file) {
+		return nil, false
+	}
+	b, err := os.ReadFile(filepath.Join(cfg.baseDir, file))
+	if errors.Is(err, fs.ErrNotExist) {
+		return map[string]bool{}, true
+	}
+	var list []struct {
+		Name string `json:"name"`
+		ELF  string `json:"elf"`
+	}
+	if err == nil {
+		err = jsonx.Decode(b, &list, 0)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "memci: building every target on both revisions: reading %s's build list: %v\n", cfg.baseRef, err)
+		return nil, false
+	}
+	names = make(map[string]bool, len(list))
+	for _, t := range list {
+		if t.Name == "" {
+			t.Name = defaultName(t.ELF)
+		}
+		names[t.Name] = true
+	}
+	return names, true
 }
 
 // measureBench benchmarks both revisions and builds the allocation tables.
-func measureBench(cfg config) ([]section, error) {
+// With mb, it also writes the head's results as MemBrowse metrics.
+func measureBench(cfg config, mb *mbWriter) ([]section, error) {
 	args := []string{"test",
 		"-run=^$", "-bench=.", "-benchmem",
 		"-count=" + cfg.count,
@@ -236,6 +309,11 @@ func measureBench(cfg config) ([]section, error) {
 	}
 
 	module := modulePath(cfg, cfg.headDir)
+	if mb != nil {
+		if err := mb.metrics(head, module); err != nil {
+			return nil, err
+		}
+	}
 	byteRows, allocRows := benchRows(base, head)
 
 	// Allocation counts are whole numbers produced by the same code path every
@@ -306,31 +384,53 @@ func allocHeadline(allocRows, byteRows []Row) string {
 }
 
 // measureSize builds each target on both revisions and diffs the results with
-// bindiff.
-func measureSize(cfg config, targets []target, dir string) (section, []growth, error) {
+// bindiff. With mb, it also writes each target's MemBrowse report.
+func measureSize(cfg config, targets []target, dir string, mb *mbWriter) (section, []growth, error) {
 	if len(targets) == 0 {
 		return section{}, nil, errors.New("no targets to build")
 	}
 	var sec section
 	var growths []growth
-	var totalRows []Row // One per target, for the totals table.
-	var summaries []string
+	var totalRows []Row   // One per compared target, for the totals table.
+	var compared []target // Targets the base also builds.
+	var summaries, fresh []string
 	for i, t := range targets {
-		if err := build(cfg, t, cfg.baseDir); err != nil {
-			return section{}, nil, fmt.Errorf("building %s at %s: %w", t.Name, cfg.baseRef, err)
-		}
-		basePath := filepath.Join(dir, fmt.Sprintf("base-%d-%s", i, filepath.Base(t.ELF)))
-		if err := stash(t.elfPath(cfg.baseDir), basePath); err != nil {
-			return section{}, nil, fmt.Errorf("%s at %s: %w", t.Name, cfg.baseRef, err)
+		var basePath string
+		if !t.headOnly {
+			if err := build(cfg, t, cfg.baseDir); err != nil {
+				return section{}, nil, fmt.Errorf("building %s at %s: %w", t.Name, cfg.baseRef, err)
+			}
+			basePath = filepath.Join(dir, fmt.Sprintf("base-%d-%s", i, filepath.Base(t.ELF)))
+			if err := stash(t.elfPath(cfg.baseDir), basePath); err != nil {
+				return section{}, nil, fmt.Errorf("%s at %s: %w", t.Name, cfg.baseRef, err)
+			}
 		}
 		if err := build(cfg, t, cfg.headDir); err != nil {
 			return section{}, nil, fmt.Errorf("building %s at %s: %w", t.Name, cfg.headRef, err)
 		}
+		headPath := t.elfPath(cfg.headDir)
 
-		raw, err := command(cfg, cfg.headDir, bindiffArgv(cfg, t, basePath, t.elfPath(cfg.headDir)))
-		if err != nil {
-			return section{}, nil, fmt.Errorf("diffing %s: %w", t.Name, err)
+		var raw []byte
+		var err error
+		if !t.headOnly {
+			if raw, err = command(cfg, cfg.headDir, bindiffArgv(cfg, t, basePath, headPath)); err != nil {
+				return section{}, nil, fmt.Errorf("diffing %s: %w", t.Name, err)
+			}
 		}
+		if mb != nil && t.Membrowse {
+			if err := mb.report(cfg, t, basePath, headPath); err != nil {
+				return section{}, nil, err
+			}
+		}
+		if err := saveArtifacts(cfg, t, basePath, headPath, raw); err != nil {
+			return section{}, nil, fmt.Errorf("keeping artifacts of %s: %w", t.Name, err)
+		}
+		if t.headOnly {
+			fresh = append(fresh, "`"+t.Name+"`")
+			continue
+		}
+		compared = append(compared, t)
+
 		rows, sum, err := sizeRows(t.Name, raw)
 		if err != nil {
 			return section{}, nil, err
@@ -366,14 +466,22 @@ func measureSize(cfg config, targets []target, dir string) (section, []growth, e
 
 	sec.scope = quantity(len(targets), "binary", "binaries")
 	switch {
+	case len(compared) == 0:
+		// Nothing to compare; the note below says why.
 	case len(summaries) == 0:
 		sec.headline = "Binary size unchanged."
-	case len(targets) == 1:
+	case len(compared) == 1:
 		sec.headline = fmt.Sprintf("Binary size %s.", signedBy(float64(growths[0].bytes), humanBytes))
 	default:
 		sec.headline = fmt.Sprintf("Binary size: %s.", strings.Join(summaries, ", "))
 	}
-	if t, ok := totalsTable(totalRows, targets); ok {
+	if len(fresh) > 0 {
+		// A target the base's build list lacks has no base build: its size is
+		// not a change this PR makes to anything, so it is named, not counted.
+		sec.notes = append(sec.notes, fmt.Sprintf("New in `%s`'s build list, so not compared: %s.",
+			cfg.headRef, strings.Join(fresh, ", ")))
+	}
+	if t, ok := totalsTable(totalRows, compared); ok {
 		sec.tables = append(sec.tables, t)
 	}
 	sec.detailsSummary = fmt.Sprintf("Breakdown by %s", cfg.kind)
