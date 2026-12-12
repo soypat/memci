@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +8,8 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+
+	"github.com/soypat/memci/internal/jsonx"
 )
 
 // target is one binary to measure: a command that builds it, and where that
@@ -21,17 +22,24 @@ type target struct {
 	// Firmware ships an image into scarce RAM; a host binary ships a file whose
 	// .bss is a virtual reservation nobody pays for.
 	Mem bool `json:"mem"`
+	// LD is the linker script whose MEMORY regions a MemBrowse report places
+	// sections in, relative to the checkout unless absolute. Environment
+	// variables are expanded, so a TinyGo target can name
+	// "$TINYGOROOT/targets/nrf52.ld". Without one, regions are inferred from the
+	// binary's segments.
+	LD string `json:"ld"`
+	// Defsym defines symbols the script expects from the linker command line,
+	// as --defsym does: "__flash_size=2048K".
+	Defsym []string `json:"defsym"`
 }
 
 // parseTargets decodes the -targets-json value. An action input can only ever
 // be a string, so a workflow passes this as a block scalar.
 func parseTargets(raw string) ([]target, error) {
 	var out []target
-	dec := json.NewDecoder(strings.NewReader(raw))
 	// A typo in a field name would otherwise be ignored and the target measured
 	// on the wrong basis.
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&out); err != nil {
+	if err := jsonx.Decode([]byte(raw), &out, jsonx.DisallowUnknownFields); err != nil {
 		return nil, fmt.Errorf("parsing -targets-json: %w", err)
 	}
 	if len(out) == 0 {

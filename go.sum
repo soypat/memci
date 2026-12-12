@@ -1,0 +1,6 @@
+github.com/soypat/archive v0.0.0-20260901132919-feccf583f5d8 h1:erfTPGmNgcBk4LWDGyzFa8SgkJRv844mf9PtrnGbA0U=
+github.com/soypat/archive v0.0.0-20260901132919-feccf583f5d8/go.mod h1:bmojNigH+o11aZMzOkYeAjCoazvAlHydiULrm5wJy+Q=
+github.com/soypat/lexorg v0.1.2 h1:WaJHXfL0r8QoGMbL31JppgDjgqv9rDu/cVQwEXTD0Dw=
+github.com/soypat/lexorg v0.1.2/go.mod h1:iK2sgPdrDdmLyjzPosyl5bPEaF7w/MI9kaDpqLVyxJk=
+github.com/soypat/tinyboot v0.0.0-20261212034335-23ec83f75b7d h1:pAtOGXccA+3xLCU6gHRK9RhQtqibDGAJz/OKWwABrys=
+github.com/soypat/tinyboot v0.0.0-20261212034335-23ec83f75b7d/go.mod h1:eiSOAYBFCJePVIW1L2U2EuAIl0gqe1I4Ao3jC4UrWKU=

@@ -39,11 +39,13 @@ func TestEndToEnd(t *testing.T) {
 		t.Skip("end to end test builds and benchmarks two checkouts")
 	}
 	cfg := fixtureConfig(t)
+	cfg.membrowseDir = t.TempDir()
 
 	sections, growths, err := measure(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkMembrowseDir(t, cfg.membrowseDir, "httpsrvfixture", `"BenchmarkGreet allocs/op":{"value":2,"unit":"allocs/op"}`)
 	if len(growths) != 1 || growths[0].target != "httpsrvfixture" {
 		t.Fatalf("growths = %v, want one httpsrvfixture entry", growths)
 	}

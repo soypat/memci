@@ -280,6 +280,7 @@ go run github.com/soypat/memci@latest -base /tmp/base -targets ./cmd/...
 | `-top` | `25` | Rows per table, largest changes first. |
 | `-fail-on-growth` | `-1` | Exit non-zero past this many bytes of growth, per target. |
 | `-bindiff` | `bindiff` | Command to run; may include arguments, e.g. `go run ./cmd/bindiff`. |
+| `-membrowse-dir` | | Also write [MemBrowse](#membrowse) upload bodies to this directory. |
 
 `-kind` is worth tuning to the binary. For firmware, `segment` is the flash
 footprint and `package` explains it. For host binaries much of the file is
@@ -292,3 +293,34 @@ installing one:
 go run github.com/soypat/memci@latest -base /tmp/base -targets ./cmd/... \
   -bindiff "go run ./cmd/bindiff"
 ```
+
+## MemBrowse
+
+With `-membrowse-dir DIR`, memci also writes the request bodies of a
+[MemBrowse](https://membrowse.com) upload for the head revision:
+
+- `<target>.upload.json` for each target: the memory regions, the sections
+  placed in them, every function and data object, and the program headers.
+  Functions carry the source file and line the DWARF line table gives them. When the base is the
+  head's parent and both builds have the same footprint, the report is marked
+  `identical` and carries no analysis.
+- `metrics.json` with each benchmark's median `B/op` and `allocs/op`, attached
+  to the first target. More than 200 metrics spill into `metrics.2.json` and on.
+
+memci does not send them yet.
+
+Regions come from the target's linker script, named by two more fields:
+
+```json
+{"name": "pico",
+ "build": "tinygo build -o fw.elf -target=pico ./cmd/fw",
+ "elf": "fw.elf",
+ "ld": "$TINYGOROOT/targets/rp2040.ld",
+ "defsym": ["__flash_size=2048K"]}
+```
+
+`ld` is relative to the checkout unless absolute, and environment variables in
+it are expanded. An `INCLUDE` is looked for beside the script, in the directory
+above it (where TinyGo's `targets/` live) and in the checkout. `defsym` defines
+the symbols the script expects from the linker's command line. A target without
+`ld`, such as a host binary, gets regions inferred from its loadable segments.

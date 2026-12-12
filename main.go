@@ -49,6 +49,7 @@ type config struct {
 	title            string
 	marker           string
 	out              string
+	membrowseDir     string
 	verbose          bool
 }
 
@@ -80,6 +81,7 @@ func run() error {
 	flag.StringVar(&cfg.title, "title", "", "Report heading. The default names the two revisions being compared.")
 	flag.StringVar(&cfg.marker, "marker", defaultMarker, "HTML marker embedded in the report so a commenter can update in place.")
 	flag.StringVar(&cfg.out, "o", "", "Write the report here instead of stdout.")
+	flag.StringVar(&cfg.membrowseDir, "membrowse-dir", "", "Write MemBrowse upload bodies here: <target>.upload.json per target and metrics.json for benchmarks.")
 	flag.BoolVar(&cfg.verbose, "v", false, "Log each command as it runs.")
 	flag.Parse()
 
@@ -131,6 +133,12 @@ type growth struct {
 // measure runs both halves and returns the report sections along with each
 // target's binary growth.
 func measure(cfg config) (sections []section, growths []growth, err error) {
+	var mb *mbWriter
+	if cfg.membrowseDir != "" {
+		if mb, err = newMBWriter(cfg); err != nil {
+			return nil, nil, err
+		}
+	}
 	if cfg.targets != "" || cfg.targetsJSON != "" {
 		// The sugar builds into this directory, and every target's base binary
 		// is stashed here before the head build overwrites it.
@@ -144,7 +152,7 @@ func measure(cfg config) (sections []section, growths []growth, err error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		s, g, err := measureSize(cfg, targets, dir)
+		s, g, err := measureSize(cfg, targets, dir, mb)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -152,7 +160,7 @@ func measure(cfg config) (sections []section, growths []growth, err error) {
 		growths = g
 	}
 	if cfg.benchPattern != "" {
-		s, err := measureBench(cfg)
+		s, err := measureBench(cfg, mb)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -209,7 +217,8 @@ func loadBuilds(cfg config) (string, error) {
 }
 
 // measureBench benchmarks both revisions and builds the allocation tables.
-func measureBench(cfg config) ([]section, error) {
+// With mb, it also writes the head's results as MemBrowse metrics.
+func measureBench(cfg config, mb *mbWriter) ([]section, error) {
 	args := []string{"test",
 		"-run=^$", "-bench=.", "-benchmem",
 		"-count=" + cfg.count,
@@ -236,6 +245,11 @@ func measureBench(cfg config) ([]section, error) {
 	}
 
 	module := modulePath(cfg, cfg.headDir)
+	if mb != nil {
+		if err := mb.metrics(head, module); err != nil {
+			return nil, err
+		}
+	}
 	byteRows, allocRows := benchRows(base, head)
 
 	// Allocation counts are whole numbers produced by the same code path every
@@ -306,8 +320,8 @@ func allocHeadline(allocRows, byteRows []Row) string {
 }
 
 // measureSize builds each target on both revisions and diffs the results with
-// bindiff.
-func measureSize(cfg config, targets []target, dir string) (section, []growth, error) {
+// bindiff. With mb, it also writes each target's MemBrowse report.
+func measureSize(cfg config, targets []target, dir string, mb *mbWriter) (section, []growth, error) {
 	if len(targets) == 0 {
 		return section{}, nil, errors.New("no targets to build")
 	}
@@ -330,6 +344,11 @@ func measureSize(cfg config, targets []target, dir string) (section, []growth, e
 		raw, err := command(cfg, cfg.headDir, bindiffArgv(cfg, t, basePath, t.elfPath(cfg.headDir)))
 		if err != nil {
 			return section{}, nil, fmt.Errorf("diffing %s: %w", t.Name, err)
+		}
+		if mb != nil {
+			if err := mb.report(cfg, t, basePath, t.elfPath(cfg.headDir)); err != nil {
+				return section{}, nil, err
+			}
 		}
 		rows, sum, err := sizeRows(t.Name, raw)
 		if err != nil {

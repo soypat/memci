@@ -81,3 +81,8 @@ local
 
 # If running a python script.
 */__pycache__/*
+
+# Fixtures the membrowse tests read.
+!membrowse/testdata/*.elf
+!membrowse/testdata/*.wasm
+!membrowse/testdata/*.json
