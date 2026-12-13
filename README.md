@@ -351,6 +351,8 @@ report of its head build. memci keeps it in `memci.json`, and
   placed in them, every function, data object and linker-defined symbol (such
   as `__isr_vector`), and the program headers. A symbol's address is its ELF
   value, odd for an ARM Thumb function, as the MemBrowse CLI reports it.
+  It names the toolchain the binary records: TinyGo's version from `.comment`
+  (`tinygo-0.45.0`), or Go's from `.go.buildinfo` (`go-1.26.0`).
   Functions carry the source file and line the DWARF line table gives them,
   named the same on every machine: relative to the checkout
   (`internal/jsonx/jsonx.go`), by import path for Go's and TinyGo's sources

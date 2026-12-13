@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -103,8 +104,9 @@ func TestEndToEndTinyGo(t *testing.T) {
 
 	var up struct {
 		Analysis struct {
-			Machine string `json:"machine"`
-			Layout  map[string]struct {
+			Machine   string `json:"machine"`
+			Toolchain string `json:"toolchain"`
+			Layout    map[string]struct {
 				Address  uint64 `json:"address"`
 				Limit    uint64 `json:"limit_size"`
 				Used     uint64 `json:"used_size"`
@@ -127,6 +129,12 @@ func TestEndToEndTinyGo(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &up.Analysis
+	// The TinyGo that built it: "tinygo version 0.45.0[-dev-…] linux/amd64 (...)".
+	v, err := exec.Command("tinygo", "version").Output()
+	release := regexp.MustCompile(`^tinygo version (\d+\.\d+(?:\.\d+)?)`).FindSubmatch(v)
+	if err != nil || release == nil || a.Toolchain != "tinygo-"+string(release[1]) {
+		t.Errorf("toolchain %q, want tinygo version's %q (%v)", a.Toolchain, v, err)
+	}
 	var regions []string
 	for name := range a.Layout {
 		regions = append(regions, name)

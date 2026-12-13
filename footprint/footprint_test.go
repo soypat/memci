@@ -2,12 +2,15 @@ package footprint
 
 import (
 	"bytes"
+	"debug/buildinfo"
 	"debug/elf"
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -493,5 +496,55 @@ func TestErrors(t *testing.T) {
 	var err error = ErrNoProgress
 	if !errors.Is(err, ErrNoProgress) || errors.Is(err, build.ErrNoDebugLine) {
 		t.Error("errors.Is")
+	}
+}
+
+// TestToolchain checks an analysis names the toolchain the binary records,
+// as debug/elf and debug/buildinfo read it.
+func TestToolchain(t *testing.T) {
+	b := Builder{NoLines: true}
+	var a Analysis
+	release := regexp.MustCompile(`^(?:TinyGo version |go)(\d+\.\d+(?:\.\d+)?)`)
+
+	bin := elftest.Tinyboot(t, elftest.BlinkyELF)
+	analyze(t, &b, &a, bin, nil)
+	f, err := elf.NewFile(bytes.NewReader(bin))
+	if err != nil {
+		t.Fatal(err)
+	}
+	comment, err := f.Section(".comment").Data()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want string
+	for _, entry := range bytes.Split(comment, []byte{0}) {
+		if m := release.FindSubmatch(entry); m != nil && want == "" {
+			want = "tinygo-" + string(m[1])
+		}
+	}
+	if got := string(a.Bytes(a.Toolchain)); want == "" || got != want {
+		t.Errorf("blinky: toolchain %q, want %q", got, want)
+	}
+
+	// This test, built by Go's gc toolchain, which records its release in
+	// .go.buildinfo and writes no .comment.
+	if info, err := buildinfo.ReadFile(os.Args[0]); err == nil && release.MatchString(info.GoVersion) {
+		exe, err := os.ReadFile(os.Args[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := elf.NewFile(bytes.NewReader(exe)); err == nil {
+			analyze(t, &b, &a, exe, nil)
+			want := "go-" + release.FindStringSubmatch(info.GoVersion)[1]
+			if got := string(a.Bytes(a.Toolchain)); got != want {
+				t.Errorf("test binary: toolchain %q, want %q", got, want)
+			}
+		}
+	}
+
+	// A WebAssembly module records none.
+	analyze(t, &b, &a, elftest.Tinyboot(t, elftest.TinyWasm), nil)
+	if a.Toolchain.n != 0 {
+		t.Errorf("wasm: toolchain %q", a.Bytes(a.Toolchain))
 	}
 }
