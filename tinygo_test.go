@@ -86,9 +86,11 @@ func TestEndToEndTinyGo(t *testing.T) {
 				} `json:"sections"`
 			} `json:"memory_layout"`
 			Symbols []struct {
-				Name string `json:"name"`
-				File string `json:"source_file"`
-				Line int    `json:"source_line"`
+				Name    string `json:"name"`
+				Address uint64 `json:"address"`
+				Type    string `json:"type"`
+				File    string `json:"source_file"`
+				Line    int    `json:"source_line"`
 			} `json:"symbols"`
 		} `json:"memory_analysis"`
 	}
@@ -131,17 +133,49 @@ func TestEndToEndTinyGo(t *testing.T) {
 			t.Errorf("%s: used %d, sections add to %d", name, r.Used, sum)
 		}
 	}
-	// Source paths are relative to the checkout.
-	found := false
+	// Source paths are relative to the checkout, or import paths for Go's
+	// and TinyGo's own sources, or relative to TINYGOROOT for its C libraries:
+	// never where this machine keeps them, nor a module's version.
+	goroot, err := exec.Command("go", "env", "GOROOT", "GOMODCACHE").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := append(strings.Fields(string(goroot)), os.Getenv("TINYGOROOT"))
+	var run, isrVector bool
+	files := map[string]bool{}
 	for _, s := range a.Symbols {
-		if s.Name == "main.run" {
-			found = s.File == "testdata/tinygo-main/main.go" && s.Line > 0
-			if !found {
-				t.Errorf("main.run at %s:%d", s.File, s.Line)
+		for _, root := range roots {
+			if strings.HasPrefix(s.File, root+"/") {
+				t.Errorf("%s: %s names this machine's %s", s.Name, s.File, root)
+			}
+		}
+		if strings.Contains(s.File, "@v") || strings.Contains(s.File, "/goroot-") {
+			t.Errorf("%s: %s names a version", s.Name, s.File)
+		}
+		if dir, _, ok := strings.Cut(s.File, "/"); ok {
+			files[dir] = true
+		}
+		switch s.Name {
+		case "main.run":
+			// A Thumb function's address is its symbol value, bit 0 set.
+			run = s.File == "testdata/tinygo-main/main.go" && s.Line > 0 && s.Type == "FUNC" && s.Address&1 == 1
+			if !run {
+				t.Errorf("main.run: %+v", s)
+			}
+		case "__isr_vector":
+			// The vector table, which the linker script names: no code.
+			isrVector = s.Type == "NOTYPE" && s.File == "" && s.Address == 0x10000100
+			if !isrVector {
+				t.Errorf("__isr_vector: %+v", s)
 			}
 		}
 	}
-	if !found {
-		t.Error("no main.run symbol with its source position")
+	if !run || !isrVector {
+		t.Errorf("main.run found %v, __isr_vector found %v", run, isrVector)
+	}
+	for _, dir := range []string{"runtime", "encoding", "device", "lib"} {
+		if !files[dir] {
+			t.Errorf("no source file in %s/; directories: %v", dir, files)
+		}
 	}
 }

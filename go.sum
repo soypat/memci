@@ -10,3 +10,7 @@ github.com/soypat/tinyboot v0.0.0-20261212034335-23ec83f75b7d h1:pAtOGXccA+3xLCU
 github.com/soypat/tinyboot v0.0.0-20261212034335-23ec83f75b7d/go.mod h1:eiSOAYBFCJePVIW1L2U2EuAIl0gqe1I4Ao3jC4UrWKU=
 github.com/soypat/tinyboot v0.0.0-20261212184358-fbc7b9e3c3e7 h1:RytuR0aotC/UmACKMUPb2zHFyzPOYn/9rCRsP2sRPUs=
 github.com/soypat/tinyboot v0.0.0-20261212184358-fbc7b9e3c3e7/go.mod h1:eiSOAYBFCJePVIW1L2U2EuAIl0gqe1I4Ao3jC4UrWKU=
+github.com/soypat/tinyboot v0.0.0-20261213053211-489f913b02bb h1:XTEjwnVvi0/NzrWpaNW39aN76HrHH9lA05AyL55Y5V0=
+github.com/soypat/tinyboot v0.0.0-20261213053211-489f913b02bb/go.mod h1:eiSOAYBFCJePVIW1L2U2EuAIl0gqe1I4Ao3jC4UrWKU=
+github.com/soypat/tinyboot v0.0.0-20261213053458-da677075cd71 h1:TgCuuFyOWsccJMY+iSg1MuhhDUooLkTheQrE9EhHiGg=
+github.com/soypat/tinyboot v0.0.0-20261213053458-da677075cd71/go.mod h1:eiSOAYBFCJePVIW1L2U2EuAIl0gqe1I4Ao3jC4UrWKU=

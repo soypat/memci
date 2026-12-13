@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
@@ -44,6 +45,7 @@ func newMBWriter(cfg config) (*mbWriter, error) {
 		return nil, err
 	}
 	w := &mbWriter{dir: cfg.membrowseDir}
+	w.builder.GoRoots, w.builder.ModCache = toolchainRoots(cfg)
 	git, err := gitMetadata(cfg, cfg.headDir)
 	if err != nil {
 		return nil, fmt.Errorf("reading %s's commit: %w", cfg.headRef, err)
@@ -60,6 +62,28 @@ func newMBWriter(cfg config) (*mbWriter, error) {
 		return nil, fmt.Errorf("reading %s's commit: %w", cfg.baseRef, err)
 	}
 	return w, nil
+}
+
+// toolchainRoots returns where Go installations and the module cache keep
+// source files, which reports name by import path rather than by where this
+// machine keeps them. A root that cannot be found is left out, and the files
+// beneath it keep their full paths.
+func toolchainRoots(cfg config) (goRoots []string, modCache string) {
+	out, err := command(cfg, cfg.headDir, []string{"go", "env", "GOROOT", "GOMODCACHE"})
+	if lines := strings.Split(strings.TrimSpace(string(out)), "\n"); err == nil && len(lines) == 2 {
+		goRoots = append(goRoots, filepath.ToSlash(lines[0]))
+		modCache = filepath.ToSlash(lines[1])
+	}
+	tinygoRoot := os.Getenv("TINYGOROOT")
+	if _, err := exec.LookPath("tinygo"); tinygoRoot == "" && err == nil {
+		if out, err := command(cfg, cfg.headDir, []string{"tinygo", "env", "TINYGOROOT"}); err == nil {
+			tinygoRoot = strings.TrimSpace(string(out))
+		}
+	}
+	if tinygoRoot != "" {
+		goRoots = append(goRoots, filepath.ToSlash(tinygoRoot))
+	}
+	return goRoots, modCache
 }
 
 // report analyzes both builds of a target and writes the head's report. The

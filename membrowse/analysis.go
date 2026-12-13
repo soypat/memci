@@ -79,7 +79,8 @@ type Symbol struct {
 	xobj.Symbol
 	Name Str
 	// Addr is the symbol's run-time address: its section's address plus Off.
-	// The low bit an ARM Thumb function's ELF value carries is not part of it.
+	// The low bit an ARM Thumb function's ELF value carries is not part of it;
+	// [Symbol.Value] has it.
 	Addr uint64
 	Sec  int32 // Index into [Analysis.Sections].
 	// File and Line give where the symbol is defined, when the line table
@@ -87,6 +88,15 @@ type Symbol struct {
 	// Line zero otherwise.
 	File Str
 	Line uint32
+}
+
+// Value is the symbol's value as its ELF symbol table records it, which a
+// report gives as its address: Addr, plus 1 for an ARM Thumb function.
+func (s *Symbol) Value() uint64 {
+	if s.Thumb {
+		return s.Addr | 1
+	}
+	return s.Addr
 }
 
 // Analysis is one binary's memory footprint: the portal's memory_analysis.
@@ -163,7 +173,8 @@ func (a *Analysis) Equal(b *Analysis) bool {
 	}
 	for i := range a.Symbols {
 		r, s := &a.Symbols[i], &b.Symbols[i]
-		if r.Addr != s.Addr || r.Size != s.Size || r.Func != s.Func || r.Bind != s.Bind ||
+		if r.Addr != s.Addr || r.Size != s.Size || r.Func != s.Func || r.Untyped != s.Untyped ||
+			r.Thumb != s.Thumb || r.Bind != s.Bind ||
 			r.Sec != s.Sec || r.Line != s.Line ||
 			!bytes.Equal(a.Bytes(r.Name), b.Bytes(s.Name)) ||
 			!bytes.Equal(a.Bytes(r.File), b.Bytes(s.File)) {
@@ -253,11 +264,11 @@ func (a *Analysis) write(w *jsonx.Writer) {
 		w.Key("name")
 		w.Bytes(a.Bytes(s.Name))
 		w.Key("address")
-		w.Uint(s.Addr)
+		w.Uint(s.Value())
 		w.Key("size")
 		w.Uint(s.Size)
 		w.Key("type")
-		w.String(symTypeName(s.Func))
+		w.String(symTypeName(&s.Symbol))
 		w.Key("binding")
 		w.String(bindName(s.Bind))
 		w.Key("section")

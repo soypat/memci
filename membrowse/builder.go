@@ -23,9 +23,25 @@ type Builder struct {
 	// binary with compressed DWARF gets no source positions, and
 	// [Builder.LinesErr] reports [elfutil.ErrNoZlib].
 	Zlib *zlib.Reader
-	// SourceRoot is trimmed from the front of source paths, so a report names
-	// files relative to the repository rather than the machine that built it.
+	// SourceRoot is the repository the binary was built from. Source paths
+	// beneath it are named relative to it, "internal/jsonx/jsonx.go", so a
+	// report names a file the same on every machine that builds it.
 	SourceRoot string
+	// GoRoots are Go installations, such as GOROOT and TinyGo's TINYGOROOT.
+	// Source paths beneath their src directories are named by import path,
+	// "encoding/json/encode.go", as Go's -trimpath names them, and others
+	// beneath them relative to them, "lib/picolibc/newlib/libc/string/memcpy.c",
+	// as for the C libraries TinyGo builds. So are those
+	// beneath the copy of GOROOT TinyGo assembles in its cache, whose name
+	// changes with every release.
+	GoRoots []string
+	// ModCache is GOMODCACHE. Source paths beneath it are named by module
+	// path without the module's version,
+	// "github.com/soypat/tinyboot/build/xelf/file.go", so that upgrading a
+	// dependency changes the files it changes rather than renaming them all.
+	// A relative path naming a version, as -trimpath writes them, loses it
+	// too. Where roots nest, the deepest holding a path names it.
+	ModCache string
 	// NoLines skips source attribution.
 	NoLines bool
 

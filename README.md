@@ -343,8 +343,16 @@ report of its head build. memci writes the request bodies to
 beside the report, and [memci/publish uploads them](#uploading):
 
 - `<target>.upload.json` for each such target: the memory regions, the sections
-  placed in them, every function and data object, and the program headers.
-  Functions carry the source file and line the DWARF line table gives them. When the base is the
+  placed in them, every function, data object and linker-defined symbol (such
+  as `__isr_vector`), and the program headers. A symbol's address is its ELF
+  value, odd for an ARM Thumb function, as the MemBrowse CLI reports it.
+  Functions carry the source file and line the DWARF line table gives them,
+  named the same on every machine: relative to the checkout
+  (`internal/jsonx/jsonx.go`), by import path for Go's and TinyGo's sources
+  (`encoding/json/encode.go`, `runtime/gc_blocks.go`), by module path without
+  the version for dependencies (`github.com/soypat/tinyboot/build/xelf/file.go`),
+  and relative to TinyGo's root for its C libraries
+  (`lib/compiler-rt-builtins/arm/aeabi_memcpy.S`). When the base is the
   head's parent and both builds have the same footprint, the report is marked
   `identical` and carries no analysis.
 - `metrics.json` with each benchmark's median `B/op` and `allocs/op`, attached

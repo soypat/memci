@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -112,7 +113,9 @@ func analyzeBlinky(t testing.TB, b *Builder, dst *Analysis) {
 type oracle struct {
 	f    *elf.File
 	secs []oSection // Sections occupying memory (SHF_ALLOC), in section order.
-	syms []oSymbol  // FUNC and OBJECT symbols of secs, in symbol table order.
+	// FUNC, OBJECT and NOTYPE symbols of secs, in symbol table order, less
+	// unsized local NOTYPE ones: assembler labels and ARM mapping symbols.
+	syms []oSymbol
 }
 
 type oSection struct {
@@ -127,7 +130,8 @@ type oSection struct {
 type oSymbol struct {
 	name       string
 	addr, size uint64
-	fn         bool
+	value      uint64 // st_value: addr, but with the Thumb bit of an ARM Thumb function.
+	typ        elf.SymType
 	bind       elf.SymBind
 	sec        string
 }
@@ -172,8 +176,9 @@ func newOracle(t testing.TB, bin []byte) *oracle {
 		t.Fatal(err)
 	}
 	for _, s := range syms {
-		typ := elf.ST_TYPE(s.Info)
-		if typ != elf.STT_FUNC && typ != elf.STT_OBJECT ||
+		typ, bind := elf.ST_TYPE(s.Info), elf.ST_BIND(s.Info)
+		label := typ == elf.STT_NOTYPE && (bind != elf.STB_LOCAL || s.Size > 0)
+		if typ != elf.STT_FUNC && typ != elf.STT_OBJECT && !label ||
 			s.Section <= elf.SHN_UNDEF || s.Section >= elf.SHN_LORESERVE || int(s.Section) >= len(f.Sections) {
 			continue
 		}
@@ -185,8 +190,8 @@ func newOracle(t testing.TB, bin []byte) *oracle {
 		if f.Machine == elf.EM_ARM && typ == elf.STT_FUNC {
 			addr &^= 1 // Bit 0 marks a Thumb function.
 		}
-		o.syms = append(o.syms, oSymbol{name: s.Name, addr: addr, size: s.Size,
-			fn: typ == elf.STT_FUNC, bind: elf.ST_BIND(s.Info), sec: sec.Name})
+		o.syms = append(o.syms, oSymbol{name: s.Name, addr: addr, size: s.Size, value: s.Value,
+			typ: typ, bind: bind, sec: sec.Name})
 	}
 	return o
 }
@@ -203,11 +208,18 @@ type lineRange struct {
 // analysis leaves a name relative to the unit's build directory, compDir, as
 // the line table has it.
 func (r *lineRange) is(file string, line uint32) bool {
-	if !path.IsAbs(file) {
+	want := path.Clean(r.file)
+	if m := tinygoGoroot.FindStringSubmatch(want); m != nil {
+		want = m[1] // Named by import path, without TinyGo's cache directory.
+	} else if !path.IsAbs(file) {
 		file = path.Join(r.compDir, file)
 	}
-	return file == path.Clean(r.file) && int(line) == r.line
+	return file == want && int(line) == r.line
 }
+
+// tinygoGoroot matches a source path in the GOROOT TinyGo assembles in its
+// cache, capturing the import path and file name.
+var tinygoGoroot = regexp.MustCompile(`/goroot-[0-9a-f]+/src/(.+)$`)
 
 // lineRanges turns every compile unit's line table rows into ranges: a row
 // holds until the next row of its sequence.
@@ -347,15 +359,26 @@ func TestAnalyzeELF(t *testing.T) {
 	if len(a.Symbols) != len(o.syms) {
 		t.Fatalf("%d symbols, debug/elf has %d", len(a.Symbols), len(o.syms))
 	}
+	var untyped, thumb int
 	for i, want := range o.syms {
 		s := &a.Symbols[i]
 		name, sec := string(a.Bytes(s.Name)), string(a.Bytes(a.Sections[s.Sec].Name))
-		if name != want.name || s.Addr != want.addr || s.Size != want.size || s.Func != want.fn ||
+		if name != want.name || s.Addr != want.addr || s.Value() != want.value || s.Size != want.size ||
+			s.Func != (want.typ == elf.STT_FUNC) || s.Untyped != (want.typ == elf.STT_NOTYPE) ||
 			elf.SymBind(s.Bind) != want.bind || sec != want.sec {
-			t.Errorf("symbol %d: %s at %#x size %d func %v %v in %s;\nwant %s at %#x size %d func %v %v in %s",
-				i, name, s.Addr, s.Size, s.Func, elf.SymBind(s.Bind), sec,
-				want.name, want.addr, want.size, want.fn, want.bind, want.sec)
+			t.Errorf("symbol %d: %s at %#x (value %#x) size %d func %v untyped %v %v in %s;\nwant %+v",
+				i, name, s.Addr, s.Value(), s.Size, s.Func, s.Untyped, elf.SymBind(s.Bind), sec, want)
 		}
+		if s.Untyped {
+			untyped++
+		}
+		if s.Value() != s.Addr {
+			thumb++
+		}
+	}
+
+	if untyped == 0 || thumb == 0 {
+		t.Errorf("%d untyped symbols, %d Thumb functions: the binary no longer tests both", untyped, thumb)
 	}
 
 	if len(a.Progs) != len(o.f.Progs) {
@@ -388,6 +411,12 @@ func TestSourceLines(t *testing.T) {
 		file := string(a.Bytes(s.File))
 		want, n := firstPosition(ranges, s.Addr, s.Addr+max(s.Size, 1))
 		switch {
+		case s.Untyped:
+			// The vector table at address 0 lies under line sequences of code
+			// the linker discarded and moved there.
+			if file != "" || s.Line != 0 {
+				t.Errorf("untyped %s: %s:%d", a.Bytes(s.Name), file, s.Line)
+			}
 		case n == 0:
 			if file != "" || s.Line != 0 {
 				t.Errorf("%s: %s:%d, no line range overlaps it", a.Bytes(s.Name), file, s.Line)
@@ -729,12 +758,11 @@ func TestReportJSON(t *testing.T) {
 	}
 	for i, want := range o.syms {
 		s := &g.Symbols[i]
-		typ := "OBJECT"
-		if want.fn {
-			typ = "FUNC"
-		}
+		typ := strings.TrimPrefix(want.typ.String(), "STT_")
 		pos := &a.Symbols[i] // Positions are TestSourceLines' to check.
-		if s.Name != want.name || s.Address != want.addr || s.Size != want.size || s.Type != typ ||
+		// The address is the ELF symbol value, as upload.md's example and the
+		// membrowse CLI give it: odd for a Thumb function.
+		if s.Name != want.name || s.Address != want.value || s.Size != want.size || s.Type != typ ||
 			s.Binding != strings.TrimPrefix(want.bind.String(), "STB_") || s.Section != want.sec ||
 			s.SourceFile != string(a.Bytes(pos.File)) || s.SourceLine != pos.Line {
 			t.Errorf("symbol %d: %+v, want %+v", i, *s, want)
@@ -869,20 +897,66 @@ func TestLinesSkipped(t *testing.T) {
 	}
 }
 
-func TestTrimRoot(t *testing.T) {
-	for _, c := range []struct{ name, root, want string }{
-		{"/src/a/b.go", "/src", "a/b.go"},
-		{"/src/a/b.go", "/src/", "a/b.go"},
-		{"/src/a/b.go", "", "/src/a/b.go"},
-		{"/srcx/b.go", "/src", "/srcx/b.go"},
-		{"/src", "/src", "/src"},
-		{"/src/", "/src", "/src/"},
-		{"/", "/", "/"},
-		{"/a/b.go", "/", "a/b.go"},
+func TestSourcePath(t *testing.T) {
+	b := Builder{
+		SourceRoot: "/work/repo/",
+		GoRoots:    []string{"/usr/local/go", "/opt/tinygo", ""},
+		ModCache:   "/home/u/go/pkg/mod",
+	}
+	for _, c := range []struct{ path, want string }{
+		// The repository, relative to its root.
+		{"/work/repo/internal/jsonx/jsonx.go", "internal/jsonx/jsonx.go"},
+		{"/work/repo", "/work/repo"},
+		{"/work/repox/a.go", "/work/repox/a.go"},
+		// Go installations, by import path.
+		{"/usr/local/go/src/encoding/json/encode.go", "encoding/json/encode.go"},
+		{"/opt/tinygo/src/runtime/hashmap.go", "runtime/hashmap.go"},
+		{"/usr/local/go/src/", "src/"},
+		// Elsewhere in them, relative to them: TinyGo's C libraries.
+		{"/opt/tinygo/lib/compiler-rt-builtins/arm/aeabi_memcpy.S", "lib/compiler-rt-builtins/arm/aeabi_memcpy.S"},
+		{"/opt/tinygo/targets/rp2040-boot-stage2.S", "targets/rp2040-boot-stage2.S"},
+		{"/usr/local/go/pkg/include/textflag.h", "pkg/include/textflag.h"},
+		{"/opt/tinygox/src/a.go", "/opt/tinygox/src/a.go"},
+		// TinyGo's cached GOROOT, whose name changes with every release.
+		{"/home/u/.cache/tinygo/goroot-e5877d9d38ab19a9/src/device/arm/interrupts.c", "device/arm/interrupts.c"},
+		{"/x/goroot-/src/a.c", "/x/goroot-/src/a.c"},
+		{"/x/goroot-zz/src/a.c", "/x/goroot-zz/src/a.c"},
+		{"/x/goroot-ab/srcx/a.c", "/x/goroot-ab/srcx/a.c"},
+		{"/x/goroot-ab/goroot-cd/src/a.c", "a.c"},
+		// The module cache, by module path, unescaped and without the version.
+		{"/home/u/go/pkg/mod/github.com/soypat/tinyboot@v0.0.0-20261212184358-fbc7b9e3c3e7/build/xld/script.go",
+			"github.com/soypat/tinyboot/build/xld/script.go"},
+		{"/home/u/go/pkg/mod/github.com/!burnt!sushi/toml@v1.2.0/decode.go", "github.com/BurntSushi/toml/decode.go"},
+		{"/home/u/go/pkg/mod/golang.org/x/mod@v0.20.0/module/module.go", "golang.org/x/mod/module/module.go"},
+		{"/home/u/go/pkg/mod/cache/download/x.go", "cache/download/x.go"},
+		{"/home/u/go/pkg/mod/a@v1", "a@v1"},
+		// -trimpath: relative, with a version for a dependency.
+		{"github.com/soypat/tinyboot@v1.0.0/build/xelf/file.go", "github.com/soypat/tinyboot/build/xelf/file.go"},
+		{"github.com/!a@v1.0.0/b.go", "github.com/!a/b.go"},
+		{"encoding/json/encode.go", "encoding/json/encode.go"},
+		// Elsewhere: as it is.
+		{"/elsewhere/a@v1/b.go", "/elsewhere/a@v1/b.go"},
+		{"C:/Users/u/a@v1/b.go", "C:/Users/u/a@v1/b.go"},
+		{"", ""},
 	} {
-		if got := string(trimRoot([]byte(c.name), c.root)); got != c.want {
-			t.Errorf("trimRoot(%q, %q) = %q, want %q", c.name, c.root, got, c.want)
+		if got := string(b.sourcePath([]byte(c.path))); got != c.want {
+			t.Errorf("sourcePath(%q) = %q, want %q", c.path, got, c.want)
 		}
+	}
+
+	// The deepest root holding a path names it: a repository inside the
+	// module cache, a module cache inside a repository.
+	nested := Builder{SourceRoot: "/home/u/go/pkg/mod/github.com/x/y@v1.0.0", ModCache: "/home/u/go/pkg/mod"}
+	if got := string(nested.sourcePath([]byte("/home/u/go/pkg/mod/github.com/x/y@v1.0.0/a@b/c.go"))); got != "a@b/c.go" {
+		t.Errorf("repository in the module cache: %q", got)
+	}
+	nested = Builder{SourceRoot: "/r", ModCache: "/r/.cache/mod"}
+	if got := string(nested.sourcePath([]byte("/r/.cache/mod/m@v1/c.go"))); got != "m/c.go" {
+		t.Errorf("module cache in the repository: %q", got)
+	}
+	// A root of "/" holds every absolute path.
+	if got := string((&Builder{SourceRoot: "/"}).sourcePath([]byte("/a/b.go"))); got != "a/b.go" {
+		t.Errorf("root /: %q", got)
 	}
 }
 

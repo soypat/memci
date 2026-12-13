@@ -120,18 +120,32 @@ func run(w io.Writer) error {
 	c.check(a.Regions[flash].Used == textSize+dataSize, "FLASH_TEXT used")
 	c.check(a.Regions[ram].Used == dataSize+bssSize, "RAM used")
 
-	c.check(len(a.Symbols) == len(symbols), "symbols")
+	listed := 0
+	for _, want := range symbols {
+		if !want.skipped {
+			listed++
+		}
+	}
+	c.check(len(a.Symbols) == listed, "symbols")
 	if c.err != nil {
 		return c.err
 	}
-	for i, want := range symbols {
+	i := 0
+	for _, want := range symbols {
+		if want.skipped {
+			continue
+		}
 		s := &a.Symbols[i]
+		i++
 		bind := xobj.BindLocal
 		if want.global {
 			bind = xobj.BindGlobal
 		}
-		c.check(string(a.Bytes(s.Name)) == want.name && s.Addr == want.addr && s.Size == uint64(want.size) &&
-			s.Func == want.fn && s.Bind == bind && string(a.Bytes(a.Sections[s.Sec].Name)) == want.sectionStr,
+		// The address is the symbol's first byte, the value what the symbol
+		// table holds: one more for a Thumb function.
+		c.check(string(a.Bytes(s.Name)) == want.name && s.Addr == want.addr && s.Value() == uint64(want.value) &&
+			s.Size == uint64(want.size) && s.Func == (want.typ == sttFunc) && s.Untyped == (want.typ == sttNoType) &&
+			s.Thumb == (want.value&1 != 0) && s.Bind == bind && string(a.Bytes(a.Sections[s.Sec].Name)) == want.sectionStr,
 			"symbol "+want.name)
 	}
 
