@@ -74,8 +74,9 @@ func TestEndToEndTinyGo(t *testing.T) {
 
 	var up struct {
 		Analysis struct {
-			Machine string `json:"machine"`
-			Layout  map[string]struct {
+			Machine   string `json:"machine"`
+			Toolchain string `json:"toolchain"`
+			Layout    map[string]struct {
 				Address  uint64 `json:"address"`
 				Limit    uint64 `json:"limit_size"`
 				Used     uint64 `json:"used_size"`
@@ -96,6 +97,9 @@ func TestEndToEndTinyGo(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &up.Analysis
+	if !strings.HasPrefix(a.Toolchain, "tinygo-") {
+		t.Errorf("toolchain %q, want TinyGo's", a.Toolchain)
+	}
 	var regions []string
 	for name := range a.Layout {
 		regions = append(regions, name)

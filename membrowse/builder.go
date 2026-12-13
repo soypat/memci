@@ -39,6 +39,8 @@ type Builder struct {
 	maxEnd   []uint64  // Running maximum of spans[:i+1].end.
 	files    []fileRef // Current unit's file index - FileBase -> arena name.
 	linesErr error
+	// Contents of the sections naming the toolchain.
+	comment, buildinfo []byte
 }
 
 // symSpan is a symbol's extent in the address space of the line table.
@@ -62,6 +64,10 @@ type fileRef struct {
 // holding it, as the membrowse tool does. A WebAssembly module has no address
 // space to place its sections in, and gets one inferred region for its code
 // and one for its data.
+//
+// The toolchain that built an ELF binary is read from its .comment and
+// .go.buildinfo sections; one it does not recognize leaves
+// [Analysis.Toolchain] empty.
 //
 // Source attribution failing is not an error: the analysis is complete but for
 // source positions, and [Builder.LinesErr] says why.
@@ -104,6 +110,9 @@ func (b *Builder) Analyze(dst *Analysis, bin io.ReaderAt, layout *xld.Script) er
 	}
 	if err := b.addSymbols(dst); err != nil {
 		return err
+	}
+	if isELF {
+		b.detectToolchain(dst)
 	}
 	if !b.NoLines {
 		b.linesErr = b.attributeLines(dst)

@@ -50,7 +50,7 @@ func newMBWriter(cfg config) (*mbWriter, error) {
 	}
 	w.meta = membrowse.Metadata{Git: git}
 	if info, ok := debug.ReadBuildInfo(); ok {
-		w.meta.AnalysisVersion = info.Main.Version
+		w.meta.AnalysisVersion = analysisVersion(info, actionRef)
 	}
 	out, err := command(cfg, cfg.baseDir, []string{"git", "rev-parse", "HEAD"})
 	if err == nil {
@@ -60,6 +60,44 @@ func newMBWriter(cfg config) (*mbWriter, error) {
 		return nil, fmt.Errorf("reading %s's commit: %w", cfg.baseRef, err)
 	}
 	return w, nil
+}
+
+// actionRef is the ref of the memci action that built this memci, set by the
+// action with -ldflags "-X main.actionRef=...". Empty otherwise.
+var actionRef string
+
+// analysisVersion names the memci that writes a report, for its
+// analysis_version: the main module's version, which is the one memci was
+// installed at, or the pseudo-version Go 1.24 and later give a build from a git
+// checkout. A build without version control information, as from the action's
+// downloaded source, is "(devel)": the action's ref names it instead, or else
+// the commit Go recorded, as "<12 hex digits>" with "-dirty" when the checkout
+// had changes. "" when none of them is known, and the field is left out.
+func analysisVersion(info *debug.BuildInfo, ref string) string {
+	if v := info.Main.Version; v != "" && v != "(devel)" {
+		return v
+	}
+	if ref != "" {
+		return ref
+	}
+	var rev string
+	var dirty bool
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = s.Value
+		case "vcs.modified":
+			dirty = s.Value == "true"
+		}
+	}
+	if rev == "" {
+		return ""
+	}
+	rev = rev[:min(len(rev), 12)]
+	if dirty {
+		rev += "-dirty"
+	}
+	return rev
 }
 
 // report analyzes both builds of a target and writes the head's report. The
@@ -291,10 +329,15 @@ func gitMetadata(cfg config, dir string) (membrowse.Git, error) {
 				Repository struct {
 					DefaultBranch string `json:"default_branch"`
 				} `json:"repository"`
+				Forced bool `json:"forced"` // Push events only.
 			}
 			if jsonx.Decode(data, &ev, 0) == nil {
 				g.PRNumber, g.PRName = ev.PullRequest.Number, ev.PullRequest.Title
 				g.DefaultBranch = ev.Repository.DefaultBranch
+				// A re-run replays the push's event, forced flag and all, though
+				// the branch is not reset again; memci/publish keeps the flag
+				// for a run's first attempt only.
+				g.Forced = ev.Forced && os.Getenv("GITHUB_EVENT_NAME") == "push"
 			}
 		}
 	}

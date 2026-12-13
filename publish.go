@@ -28,7 +28,12 @@ import (
 //   - In GitHub Actions it runs from a workflow_run job only, and refuses a run
 //     from a fork: the project's key does not vouch for a stranger's build.
 //   - Which commit, branch and pull request a body is filed under comes from
-//     the event GitHub wrote, not from the body.
+//     the event GitHub wrote, not from the body, and so do the commit's
+//     message, author and time, and the pull request's title and author when
+//     memci/publish could ask GitHub for them. The body's base commit is kept:
+//     the measuring run read it from the checkout it built, GitHub's merge of
+//     the pull request, whose first parent the event does not name. Its forced
+//     flag is kept for the first attempt of a push run only.
 //   - A body holds the fields upload.md documents and nothing else, in files
 //     of bounded number and size.
 
@@ -48,20 +53,29 @@ var retryWaits = []time.Duration{10 * time.Second, 30 * time.Second, 60 * time.S
 var (
 	uploadKeys      = []string{"metadata", "memory_analysis"}
 	uploadMetaKeys  = []string{"target_name", "analysis_version", "identical", "build_failed", "git"}
-	uploadGitKeys   = []string{"commit_hash", "commit_message", "commit_timestamp", "base_commit_hash", "branch_name", "repository", "default_branch", "author_name", "author_email", "pr_number", "pr_name", "tags", "ancestry"}
+	uploadGitKeys   = []string{"commit_hash", "commit_message", "commit_timestamp", "base_commit_hash", "branch_name", "repository", "default_branch", "author_name", "author_email", "pr_number", "pr_name", "forced", "tags", "ancestry"}
 	metricsKeys     = []string{"metadata", "metrics"}
 	metricsMetaKeys = []string{"target_name", "git"}
 	metricsGitKeys  = []string{"commit_hash"}
 )
 
-// identity is what a body is filed under at the portal.
+// identity is what a body is filed under at the portal, as GitHub tells it.
 type identity struct {
 	commit        string
 	branch        string
 	repository    string
 	defaultBranch string
-	pr            int    // 0: not a pull request.
-	base          string // The pull request's base commit; "" keeps the body's.
+	pr            int // 0: not a pull request.
+	// prName and prAuthor are the pull request's title and author's login,
+	// from GitHub's API by way of memci/publish. "" keeps the body's title and
+	// sends no author.
+	prName, prAuthor string
+	// The commit's details, from the event's head_commit. message is "" when
+	// the event has none for the commit, and the body's are kept.
+	message, timestamp, authorName, authorEmail string
+	// push and firstAttempt describe the run: the first attempt of a push run
+	// is the only one whose forced flag stands.
+	push, firstAttempt bool
 }
 
 // runIdentity reads the identity of the run that wrote the bodies from the
@@ -69,8 +83,10 @@ type identity struct {
 // event other than push and pull_request.
 //
 // A pull request run measured GitHub's merge of the head into the base, so its
-// bodies are filed under the head commit with the base as their parent, which
-// is how the portal compares a pull request.
+// bodies are filed under the head commit, with that commit's details. Their
+// parent stays the merge's first parent, the base the run built; the
+// event's pull request base is where the branch started, which the base
+// branch may have moved on from.
 func runIdentity(path string) (identity, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -81,14 +97,21 @@ func runIdentity(path string) (identity, error) {
 			Event          string `json:"event"`
 			HeadSHA        string `json:"head_sha"`
 			HeadBranch     string `json:"head_branch"`
+			RunAttempt     int    `json:"run_attempt"`
 			HeadRepository struct {
 				FullName string `json:"full_name"`
 			} `json:"head_repository"`
+			HeadCommit *struct {
+				ID        string `json:"id"`
+				Message   string `json:"message"`
+				Timestamp string `json:"timestamp"`
+				Author    struct {
+					Name  string `json:"name"`
+					Email string `json:"email"`
+				} `json:"author"`
+			} `json:"head_commit"`
 			PullRequests []struct {
 				Number int `json:"number"`
-				Base   struct {
-					SHA string `json:"sha"`
-				} `json:"base"`
 			} `json:"pull_requests"`
 		} `json:"workflow_run"`
 		Repository struct {
@@ -117,15 +140,41 @@ func runIdentity(path string) (identity, error) {
 		branch:        run.HeadBranch,
 		repository:    ev.Repository.FullName,
 		defaultBranch: ev.Repository.DefaultBranch,
+		push:          run.Event == "push",
+		firstAttempt:  run.RunAttempt == 1,
 	}
-	if run.Event == "pull_request" && len(run.PullRequests) > 0 {
-		pr := &run.PullRequests[0]
-		id.pr = pr.Number
-		if base, err := membrowse.ParseHash(pr.Base.SHA); err == nil {
-			id.base = base.String()
+	if c := run.HeadCommit; c != nil && strings.EqualFold(c.ID, run.HeadSHA) && c.Message != "" {
+		if ts, err := time.Parse(time.RFC3339, c.Timestamp); err == nil {
+			id.message, id.timestamp = c.Message, ts.Format(time.RFC3339)
+			id.authorName, id.authorEmail = c.Author.Name, c.Author.Email
 		}
 	}
+	if run.Event == "pull_request" && len(run.PullRequests) > 0 {
+		id.pr = run.PullRequests[0].Number
+	}
 	return id, nil
+}
+
+// maxPRText bounds the pull request title and author memci/publish passes on.
+// GitHub's own limits are lower.
+const maxPRText = 1024
+
+// prDetails sets id's pull request title and author from MEMCI_PR_TITLE and
+// MEMCI_PR_AUTHOR, which memci/publish reads from GitHub's API. A value that
+// is empty, too long or holds a control character is not used.
+func (id *identity) prDetails() {
+	ok := func(s string) bool {
+		return s != "" && len(s) <= maxPRText && !strings.ContainsFunc(s, func(r rune) bool { return r < ' ' || r == 0x7f })
+	}
+	if id.pr == 0 {
+		return
+	}
+	if v := os.Getenv("MEMCI_PR_TITLE"); ok(v) {
+		id.prName = v
+	}
+	if v := os.Getenv("MEMCI_PR_AUTHOR"); ok(v) {
+		id.prAuthor = v
+	}
 }
 
 // object decodes data as a JSON object holding no key outside allowed.
@@ -181,6 +230,11 @@ func setString(obj map[string]json.RawMessage, key, value string) {
 	obj[key] = b
 }
 
+// isBool reports whether raw is a JSON boolean.
+func isBool(raw json.RawMessage) bool {
+	return string(raw) == "true" || string(raw) == "false"
+}
+
 // rewriteUpload checks an /upload body and, with id, files it under id. It
 // returns the body to send and its target's name.
 func rewriteUpload(body []byte, id *identity) ([]byte, string, error) {
@@ -213,15 +267,30 @@ func rewriteUpload(body []byte, id *identity) ([]byte, string, error) {
 		if id.defaultBranch != "" {
 			setString(git, "default_branch", id.defaultBranch)
 		}
-		if id.base != "" {
-			setString(git, "base_commit_hash", id.base)
+		if id.message != "" {
+			setString(git, "commit_message", id.message)
+			setString(git, "commit_timestamp", id.timestamp)
+			setString(git, "author_name", id.authorName)
+			setString(git, "author_email", id.authorEmail)
 		}
 		if id.pr > 0 {
 			setString(git, "pr_number", strconv.Itoa(id.pr))
+			if id.prName != "" {
+				setString(git, "pr_name", id.prName)
+			}
+			if id.prAuthor != "" {
+				setString(git, "pr_author_name", id.prAuthor)
+			}
 		} else {
 			delete(git, "pr_number")
 			delete(git, "pr_name")
 		}
+	}
+	if f, ok := git["forced"]; ok && !isBool(f) {
+		return nil, "", errors.New("metadata.git: forced is not a boolean")
+	}
+	if id != nil && !(id.push && id.firstAttempt) {
+		delete(git, "forced")
 	}
 	if !isHash(git["commit_hash"]) {
 		return nil, "", errors.New("metadata.git: commit_hash missing or not a commit hash")
@@ -241,6 +310,16 @@ func rewriteUpload(body []byte, id *identity) ([]byte, string, error) {
 	}
 	if meta["git"], err = json.Marshal(git); err != nil {
 		return nil, "", err
+	}
+	if id != nil {
+		// As the membrowse tool sends it, beside git's own copy.
+		repo := struct {
+			Name          string `json:"name"`
+			DefaultBranch string `json:"default_branch,omitempty"`
+		}{id.repository, id.defaultBranch}
+		if meta["repository"], err = json.Marshal(repo); err != nil {
+			return nil, "", err
+		}
 	}
 	if top["metadata"], err = json.Marshal(meta); err != nil {
 		return nil, "", err
@@ -342,6 +421,7 @@ func publish(cfg config, out io.Writer) error {
 		if err != nil {
 			return err
 		}
+		got.prDetails()
 		id = &got
 	} else if os.Getenv("GITHUB_ACTIONS") == "true" {
 		return errors.New("-membrowse-upload runs in GitHub Actions only from a workflow_run job, which runs no PR code; use memci/publish")

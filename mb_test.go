@@ -3,7 +3,9 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"testing"
@@ -254,6 +256,69 @@ func checkMembrowseDir(t *testing.T, dir, target string, metrics ...string) {
 	for _, m := range metrics {
 		if !strings.Contains(string(body), m) {
 			t.Errorf("metrics.json lacks %q:\n%s", m, body)
+		}
+	}
+}
+
+func TestAnalysisVersion(t *testing.T) {
+	info := func(version string, settings ...debug.BuildSetting) *debug.BuildInfo {
+		return &debug.BuildInfo{Main: debug.Module{Version: version}, Settings: settings}
+	}
+	rev := debug.BuildSetting{Key: "vcs.revision", Value: "0123456789abcdef0123456789abcdef01234567"}
+	dirty := debug.BuildSetting{Key: "vcs.modified", Value: "true"}
+	clean := debug.BuildSetting{Key: "vcs.modified", Value: "false"}
+	for _, c := range []struct {
+		info *debug.BuildInfo
+		ref  string
+		want string
+	}{
+		{info("v1.2.3", rev), "v1", "v1.2.3"}, // go install memci@v1.2.3.
+		{info("(devel)", rev), "v1", "v1"},    // Built by the action at a ref.
+		{info("(devel)", rev, clean), "", "0123456789ab"},
+		{info("(devel)", rev, dirty), "", "0123456789ab-dirty"},
+		{info("(devel)"), "", ""}, // Nothing known: the field is left out.
+		{info(""), "", ""},
+	} {
+		if got := analysisVersion(c.info, c.ref); got != c.want {
+			t.Errorf("%+v %q: %q, want %q", c.info.Main, c.ref, got, c.want)
+		}
+	}
+}
+
+// TestGitMetadataForced checks a force push is reported as one, and that
+// nothing else is.
+func TestGitMetadataForced(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"a.txt": "a"})
+	for _, c := range [][]string{{"git", "init", "-q"}, {"git", "add", "."},
+		{"git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "fixture"}} {
+		cmd := exec.Command(c[0], c[1:]...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %v\n%s", c, err, out)
+		}
+	}
+	event := filepath.Join(t.TempDir(), "event.json")
+	writeFiles(t, filepath.Dir(event), map[string]string{"event.json": `{"forced": true, "repository": {"default_branch": "main"}}`})
+	for _, c := range []struct {
+		event string
+		want  bool
+	}{{"push", true}, {"pull_request", false}} {
+		t.Setenv("GITHUB_EVENT_NAME", c.event)
+		t.Setenv("GITHUB_EVENT_PATH", event)
+		g, err := gitMetadata(config{}, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if g.Forced != c.want || g.DefaultBranch != "main" {
+			t.Errorf("%s: forced %v, default branch %q", c.event, g.Forced, g.DefaultBranch)
+		}
+		m := membrowse.Metadata{Target: "x", Git: g}
+		if got := strings.Contains(string(m.AppendJSON(nil)), `"forced":true`); got != c.want {
+			t.Errorf("%s: body has forced: %v", c.event, got)
 		}
 	}
 }

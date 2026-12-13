@@ -94,11 +94,14 @@ type Symbol struct {
 // analysis into it, so analyzing a binary into an Analysis that already held a
 // similar one allocates nothing.
 type Analysis struct {
-	Format    xobj.Format
-	Machine   xelf.Machine // ELF only.
-	FileType  xelf.Type    // ELF only.
-	Entry     uint64       // ELF only.
-	Toolchain Str          // Empty unless set by [Analysis.SetToolchain].
+	Format   xobj.Format
+	Machine  xelf.Machine // ELF only.
+	FileType xelf.Type    // ELF only.
+	Entry    uint64       // ELF only.
+	// Toolchain names the toolchain that built an ELF binary, such as
+	// "tinygo-0.45.0" or "go-1.26.0", when the binary records one
+	// [Builder.Analyze] knows. [Analysis.SetToolchain] overrides it.
+	Toolchain Str
 	Regions   []Region
 	Sections  []Section // In binary order.
 	Symbols   []Symbol  // In binary order.

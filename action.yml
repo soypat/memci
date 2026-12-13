@@ -45,6 +45,7 @@ runs:
         BINDIFF: ${{ inputs.bindiff }}
         TARGETS: ${{ inputs.targets }}
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        ACTION_REF: ${{ github.action_ref }}
       run: |
         set -euo pipefail
         # On pull_request the checkout is GitHub's test merge of the PR into the
@@ -79,7 +80,13 @@ runs:
         git worktree add --detach "${RUNNER_TEMP}/base" refs/memci/base
         # Build memci from this action's own checkout so the tool and the action
         # version cannot drift apart.
-        (cd "${GITHUB_ACTION_PATH}" && go build -o "${RUNNER_TEMP}/memci" .)
+        # The action's ref, if it has a plain one, names this memci in MemBrowse
+        # reports; memci falls back to the commit it was built from.
+        LDFLAGS=()
+        if [[ "${ACTION_REF}" =~ ^[A-Za-z0-9._/-]{1,100}$ ]]; then
+          LDFLAGS=(-ldflags "-X main.actionRef=${ACTION_REF}")
+        fi
+        (cd "${GITHUB_ACTION_PATH}" && go build ${LDFLAGS[@]+"${LDFLAGS[@]}"} -o "${RUNNER_TEMP}/memci" .)
         if [ "${BINDIFF}" != "${BINDIFF#*@}" ]; then
           GOBIN="${RUNNER_TEMP}" go install "${BINDIFF}"
           BINDIFF="${RUNNER_TEMP}/bindiff"

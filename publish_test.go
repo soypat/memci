@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -24,17 +25,36 @@ const (
 	mergeSHA = "fedcba9876543210fedcba9876543210fedcba98"
 )
 
-// runEvent writes a workflow_run event as GitHub would and returns its path.
+// runEvent writes a workflow_run event as GitHub would, for the first attempt
+// of a run of the head commit, and returns its path.
 func runEvent(t *testing.T, event, headRepo string, prs ...map[string]any) string {
 	t.Helper()
-	ev := map[string]any{
+	return writeEvent(t, map[string]any{
 		"workflow_run": map[string]any{
-			"event": event, "head_sha": headSHA, "head_branch": "feature",
+			"event": event, "head_sha": headSHA, "head_branch": "feature", "run_attempt": 1,
 			"head_repository": map[string]any{"full_name": headRepo},
-			"pull_requests":   prs,
+			"head_commit": map[string]any{"id": headSHA, "message": "head message\n\nbody",
+				"timestamp": "2026-12-01T10:00:00Z", "author": map[string]any{"name": "Head Author", "email": "head@example.com"}},
+			"pull_requests": prs,
 		},
 		"repository": map[string]any{"full_name": "owner/repo", "default_branch": "main"},
-	}
+	})
+}
+
+// headCommit is the commit details runEvent's event gives.
+var headCommit = identity{message: "head message\n\nbody", timestamp: "2026-12-01T10:00:00Z",
+	authorName: "Head Author", authorEmail: "head@example.com"}
+
+// withRun returns id with the details of headCommit and of run.
+func withRun(id identity, push, first bool) identity {
+	id.message, id.timestamp = headCommit.message, headCommit.timestamp
+	id.authorName, id.authorEmail = headCommit.authorName, headCommit.authorEmail
+	id.push, id.firstAttempt = push, first
+	return id
+}
+
+func writeEvent(t *testing.T, ev map[string]any) string {
+	t.Helper()
 	b, err := json.Marshal(ev)
 	if err != nil {
 		t.Fatal(err)
@@ -58,11 +78,19 @@ func TestRunIdentity(t *testing.T) {
 		err  string
 	}{
 		{name: "push", path: func(t *testing.T) string { return runEvent(t, "push", "owner/repo") },
-			want: identity{commit: headSHA, branch: "feature", repository: "owner/repo", defaultBranch: "main"}},
+			want: withRun(identity{commit: headSHA, branch: "feature", repository: "owner/repo", defaultBranch: "main"}, true, true)},
 		{name: "pull request", path: func(t *testing.T) string { return runEvent(t, "pull_request", "owner/repo", pr(7)) },
-			want: identity{commit: headSHA, branch: "feature", repository: "owner/repo", defaultBranch: "main", pr: 7, base: baseSHA}},
+			want: withRun(identity{commit: headSHA, branch: "feature", repository: "owner/repo", defaultBranch: "main", pr: 7}, false, true)},
 		{name: "pull request unlisted", path: func(t *testing.T) string { return runEvent(t, "pull_request", "Owner/Repo") },
-			want: identity{commit: headSHA, branch: "feature", repository: "owner/repo", defaultBranch: "main"}},
+			want: withRun(identity{commit: headSHA, branch: "feature", repository: "owner/repo", defaultBranch: "main"}, false, true)},
+		{name: "re-run, other head commit", path: func(t *testing.T) string {
+			return writeEvent(t, map[string]any{
+				"workflow_run": map[string]any{"event": "push", "head_sha": headSHA, "head_branch": "main", "run_attempt": 2,
+					"head_repository": map[string]any{"full_name": "owner/repo"},
+					"head_commit":     map[string]any{"id": mergeSHA, "message": "other", "timestamp": "2026-12-01T10:00:00Z"}},
+				"repository": map[string]any{"full_name": "owner/repo"},
+			})
+		}, want: identity{commit: headSHA, branch: "main", repository: "owner/repo", push: true}},
 		{name: "fork", path: func(t *testing.T) string { return runEvent(t, "pull_request", "stranger/repo", pr(7)) }, err: "fork"},
 		{name: "dispatch", path: func(t *testing.T) string { return runEvent(t, "workflow_dispatch", "owner/repo") }, err: "workflow_dispatch"},
 		{name: "not workflow_run", path: func(t *testing.T) string {
@@ -91,11 +119,12 @@ func TestRunIdentity(t *testing.T) {
 func uploadBody(t *testing.T) []byte {
 	t.Helper()
 	merge, _ := membrowse.ParseHash(mergeSHA)
+	base, _ := membrowse.ParseHash(baseSHA)
 	m := membrowse.Metadata{
 		Target: "pico", AnalysisVersion: "v1",
-		Git: membrowse.Git{Commit: merge, Parent: merge, Message: "m", Time: time.Unix(0, 0).UTC(),
+		Git: membrowse.Git{Commit: merge, Parent: base, Message: "m", Time: time.Unix(0, 0).UTC(),
 			Branch: "spoofed", Repository: "stranger/repo", DefaultBranch: "main", AuthorName: "a", AuthorEmail: "a@b",
-			PRNumber: 999, PRName: "title", Tags: []string{"v1"}},
+			PRNumber: 999, PRName: "title", Forced: true, Tags: []string{"v1"}},
 	}
 	m.Git.Ancestry.Push(merge)
 	// An entry point no float64 holds exactly.
@@ -105,15 +134,18 @@ func uploadBody(t *testing.T) []byte {
 
 func gitOf(t *testing.T, body []byte) map[string]any {
 	t.Helper()
+	return metaOf(t, body)["git"].(map[string]any)
+}
+
+func metaOf(t *testing.T, body []byte) map[string]any {
+	t.Helper()
 	var doc struct {
-		Metadata struct {
-			Git map[string]any `json:"git"`
-		} `json:"metadata"`
+		Metadata map[string]any `json:"metadata"`
 	}
 	if err := json.Unmarshal(body, &doc); err != nil {
 		t.Fatal(err)
 	}
-	return doc.Metadata.Git
+	return doc.Metadata
 }
 
 func TestRewriteUpload(t *testing.T) {
@@ -121,18 +153,36 @@ func TestRewriteUpload(t *testing.T) {
 	if !bytes.Contains(body, []byte("18446744073709551615")) {
 		t.Fatal("fixture lacks the large address")
 	}
-	push := identity{commit: headSHA, branch: "main", repository: "owner/repo", defaultBranch: "main"}
-	pull := identity{commit: headSHA, branch: "feature", repository: "owner/repo", defaultBranch: "main", pr: 7, base: baseSHA}
+	push := withRun(identity{commit: headSHA, branch: "main", repository: "owner/repo", defaultBranch: "main"}, true, true)
+	rerun := push
+	rerun.firstAttempt = false
+	pull := withRun(identity{commit: headSHA, branch: "feature", repository: "owner/repo", defaultBranch: "main", pr: 7}, false, true)
+	asked := pull
+	asked.prName, asked.prAuthor = "GitHub's title", "octocat"
+	bare := identity{commit: headSHA, branch: "feature", repository: "owner/repo", pr: 7}
 	for _, c := range []struct {
 		name string
 		id   *identity
 		want map[string]any // Fields of git; nil value: absent.
+		repo any            // metadata.repository; nil: absent.
 	}{
+		// The base is the body's: the parent of the commit the run built.
 		{"push", &push, map[string]any{"commit_hash": headSHA, "branch_name": "main", "repository": "owner/repo",
-			"base_commit_hash": mergeSHA, "pr_number": nil, "pr_name": nil, "commit_message": "m"}},
+			"base_commit_hash": baseSHA, "pr_number": nil, "pr_name": nil, "pr_author_name": nil, "forced": true,
+			"commit_message": "head message\n\nbody", "commit_timestamp": "2026-12-01T10:00:00Z",
+			"author_name": "Head Author", "author_email": "head@example.com"},
+			map[string]any{"name": "owner/repo", "default_branch": "main"}},
+		{"push re-run", &rerun, map[string]any{"forced": nil}, map[string]any{"name": "owner/repo", "default_branch": "main"}},
 		{"pull request", &pull, map[string]any{"commit_hash": headSHA, "branch_name": "feature", "repository": "owner/repo",
-			"base_commit_hash": baseSHA, "pr_number": "7", "pr_name": "title"}},
-		{"local", nil, map[string]any{"commit_hash": mergeSHA, "branch_name": "spoofed", "pr_number": "999"}},
+			"base_commit_hash": baseSHA, "pr_number": "7", "pr_name": "title", "pr_author_name": nil, "forced": nil,
+			"commit_message": "head message\n\nbody", "author_name": "Head Author"},
+			map[string]any{"name": "owner/repo", "default_branch": "main"}},
+		{"pull request, GitHub asked", &asked, map[string]any{"pr_name": "GitHub's title", "pr_author_name": "octocat"},
+			map[string]any{"name": "owner/repo", "default_branch": "main"}},
+		// An event without the commit's details keeps the body's.
+		{"no head commit", &bare, map[string]any{"commit_message": "m", "author_name": "a", "commit_timestamp": "1970-01-01T00:00:00Z"},
+			map[string]any{"name": "owner/repo"}},
+		{"local", nil, map[string]any{"commit_hash": mergeSHA, "branch_name": "spoofed", "pr_number": "999", "forced": true}, nil},
 	} {
 		out, target, err := rewriteUpload(body, c.id)
 		if err != nil || target != "pico" {
@@ -143,6 +193,9 @@ func TestRewriteUpload(t *testing.T) {
 			if got, ok := git[k]; want == nil && ok || want != nil && got != want {
 				t.Errorf("%s: %s = %v, want %v", c.name, k, got, want)
 			}
+		}
+		if got, want := metaOf(t, out)["repository"], c.repo; !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: metadata.repository = %v, want %v", c.name, got, want)
 		}
 		if !bytes.Contains(out, []byte(`"entry_point":18446744073709551615`)) {
 			t.Errorf("%s: the analysis did not pass through exactly", c.name)
@@ -158,7 +211,10 @@ func TestRewriteUpload(t *testing.T) {
 		"no target":       edit(`"target_name":"pico",`, ``),
 		"target control":  edit(`"target_name":"pico"`, `"target_name":"pi\nco"`),
 		"bad ancestry":    edit(`"ancestry":["`+mergeSHA+`"]`, `"ancestry":["main"]`),
-		"bad base":        edit(`"base_commit_hash":"`+mergeSHA+`"`, `"base_commit_hash":"HEAD~1"`),
+		"bad base":        edit(`"base_commit_hash":"`+baseSHA+`"`, `"base_commit_hash":"HEAD~1"`),
+		"forced string":   edit(`"forced":true`, `"forced":"true"`),
+		"repository":      edit(`"target_name":`, `"repository":{"name":"x"},"target_name":`),
+		"pr author":       edit(`"commit_hash":`, `"pr_author_name":"x","commit_hash":`),
 		"analysis list":   edit(`"memory_analysis":{`, `"memory_analysis":[{`),
 		"trailing data":   append(bytes.Clone(body), ` {}`...),
 		"not an object":   []byte(`[]`),
@@ -263,6 +319,8 @@ func TestPublish(t *testing.T) {
 	srv := httptest.NewServer(p)
 	defer srv.Close()
 	publishEnv(t, runEvent(t, "pull_request", "owner/repo", pr(7)))
+	t.Setenv("MEMCI_PR_TITLE", "GitHub's title")
+	t.Setenv("MEMCI_PR_AUTHOR", "octo\ncat") // A control character: not used.
 
 	var out bytes.Buffer
 	if err := publish(config{membrowseUpload: bodiesDir(t), membrowseURL: srv.URL}, &out); err != nil {
@@ -280,7 +338,8 @@ func TestPublish(t *testing.T) {
 			t.Errorf("request %d filed under %v, want the event's head %s", i, c, headSHA)
 		}
 	}
-	if g := gitOf(t, p.got[1]); g["pr_number"] != "7" || g["base_commit_hash"] != baseSHA || g["repository"] != "owner/repo" {
+	if g := gitOf(t, p.got[1]); g["pr_number"] != "7" || g["base_commit_hash"] != baseSHA || g["repository"] != "owner/repo" ||
+		g["pr_name"] != "GitHub's title" || g["pr_author_name"] != nil || g["commit_message"] != "head message\n\nbody" || g["forced"] != nil {
 		t.Errorf("upload git: %v", g)
 	}
 	text := out.String()

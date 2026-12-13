@@ -94,8 +94,12 @@ type Git struct {
 	AuthorEmail   string
 	PRNumber      int // Zero when the commit is not from a pull request.
 	PRName        string
-	Tags          []string
-	Ancestry      Ancestry
+	// Forced marks a commit pushed by a force push: its branch was reset to
+	// it, so the portal moves the branch's head there even if it is a commit
+	// the branch already had.
+	Forced   bool
+	Tags     []string
+	Ancestry Ancestry
 }
 
 // Metadata identifies what a [Report] describes. Its strings are few and set
@@ -162,6 +166,10 @@ func (m *Metadata) write(w *jsonx.Writer) {
 		w.Key("pr_number")
 		w.Bytes(strconv.AppendInt(buf[:0], int64(g.PRNumber), 10))
 		optional("pr_name", g.PRName)
+	}
+	if g.Forced {
+		w.Key("forced")
+		w.Bool(true)
 	}
 	if len(g.Tags) > 0 {
 		w.Key("tags")

@@ -17,7 +17,7 @@ inputs:
     description: The workflow run that produced the report.
     required: true
   token:
-    description: Token with pull-requests write and actions read permission.
+    description: Token with pull-requests write and actions read permission. MemBrowse uploads also read the pull request with it.
     default: ${{ github.token }}
   membrowse-api-key:
     description: |
@@ -80,10 +80,26 @@ runs:
       shell: bash
       env:
         MEMBROWSE_API_KEY: ${{ inputs.membrowse-api-key }}
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+        RUN_EVENT: ${{ github.event.workflow_run.event }}
       run: |
         set -euo pipefail
         dir="${RUNNER_TEMP}/memci/memci-membrowse"
         [ -d "$dir" ] || { echo "No MemBrowse reports in this run; nothing to upload."; exit 0; }
+        # The pull request's title and author, from GitHub rather than from the
+        # run's artifact. Without them the reports keep the title the run saw and
+        # name no author.
+        if [ "${RUN_EVENT}" = pull_request ] && [ -n "${PR}" ]; then
+          if pr_json="$(env -u MEMBROWSE_API_KEY gh api "repos/${REPO}/pulls/${PR}")"; then
+            MEMCI_PR_TITLE="$(jq -r '.title // empty' <<<"$pr_json")"
+            MEMCI_PR_AUTHOR="$(jq -r '.user.login // empty' <<<"$pr_json")"
+            export MEMCI_PR_TITLE MEMCI_PR_AUTHOR
+          else
+            echo "::warning::Could not read pull request #${PR}; its reports name no author."
+          fi
+        fi
         # memci from this action's source, so the tool and the action version
         # cannot drift apart, built without the key in its environment.
         (cd "${GITHUB_ACTION_PATH}/.." && env -u MEMBROWSE_API_KEY go build -o "${RUNNER_TEMP}/memci-publish" .)

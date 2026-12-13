@@ -344,7 +344,10 @@ beside the report, and [memci/publish uploads them](#uploading):
 
 - `<target>.upload.json` for each such target: the memory regions, the sections
   placed in them, every function and data object, and the program headers.
-  Functions carry the source file and line the DWARF line table gives them. When the base is the
+  Functions carry the source file and line the DWARF line table gives them. The
+  report names the toolchain the binary records: TinyGo's version from
+  `.comment`, Go's from `.go.buildinfo`, or the compilers the membrowse tool
+  recognizes there (GCC, clang, rustc, IAR, Arm Compiler). When the base is the
   head's parent and both builds have the same footprint, the report is marked
   `identical` and carries no analysis.
 - `metrics.json` with each benchmark's median `B/op` and `allocs/op`, attached
@@ -384,8 +387,11 @@ the Pico, from [.github/memci.json](.github/memci.json), and
 Add the project's MemBrowse API key as the repository secret
 `MEMBROWSE_API_KEY` and pass it to memci/publish as [above](#use-it). Each run of
 the memci workflow is then uploaded once it finishes: a push records its commit,
-and a pull request is filed under its head commit with its base as the parent,
-which is how MemBrowse compares one.
+and a pull request is filed under its head commit, with that commit's message,
+author and time, and with the base the run measured against as the parent:
+the first parent of GitHub's merge, as memci's own comparison uses. memci/publish
+also asks GitHub for the pull request's title and author, and a force push is
+recorded as one on the run's first attempt.
 
 The bodies come from a job that ran PR code, and the publish job holds the key,
 so:
@@ -398,7 +404,8 @@ so:
   memci/publish skips such runs and memci refuses them as well.
 - memci sends only the fields it writes itself, and files each body under the
   commit, branch, repository and pull request GitHub's event names rather than
-  the ones the body claims.
+  the ones the body claims. The parent commit is the body's, read from the
+  checkout the run built, which the event does not name.
 
 memci/publish builds memci with the runner's Go, which GitHub-hosted runners
 have. Outside GitHub Actions, `MEMBROWSE_API_KEY=… memci -membrowse-upload DIR`
