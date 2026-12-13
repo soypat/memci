@@ -29,6 +29,8 @@ inputs:
                            memci/publish uploads
         ld, defsym       - linker script and --defsym values whose MEMORY regions
                            the report sizes, and a MemBrowse report places sections in
+        toolchain_command - shell command printing the toolchain's name for the
+                           MemBrowse report; without it, read from the binary
         upload_artifacts - files kept in the memci-artifacts artifact: elf
       With a file, a target the base revision's copy of it does not list is
       built on the head only and reported as new.

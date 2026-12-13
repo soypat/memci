@@ -339,6 +339,13 @@ func (s *sizer) analyze(cfg config, t target, base bool, path string, dst *footp
 	if err := analyzeBinary(cfg, &s.builder, layout, dir, path, dst); err != nil {
 		return fmt.Errorf("analyzing %s at %s: %w", t.Name, ref, err)
 	}
+	if t.ToolchainCommand != "" {
+		name, err := toolchain(cfg, t, dir)
+		if err != nil {
+			return fmt.Errorf("toolchain of %s at %s: %w", t.Name, ref, err)
+		}
+		dst.SetToolchain(name) // Names it in place of what the binary records.
+	}
 	if err := dst.Profile(prof, s.kind, t.Mem); err != nil {
 		return fmt.Errorf("profiling %s at %s: %w", t.Name, ref, err)
 	}

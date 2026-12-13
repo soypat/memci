@@ -79,7 +79,7 @@ func run() error {
 	flag.StringVar(&cfg.benchtime, "benchtime", "1000x", "Benchmark -benchtime. A fixed iteration count keeps B/op comparable between revisions.")
 	flag.StringVar(&cfg.testTimeout, "timeout", "20m", "Benchmark -timeout.")
 	flag.StringVar(&cfg.targets, "targets", "", "Comma separated package patterns to build with the host toolchain and size-profile.")
-	flag.StringVar(&cfg.targetsJSON, "targets-json", "", "JSON array of builds to size-profile, or the path of a .json file holding one. Each entry has build, elf and optionally name, mem, membrowse, ld, defsym and upload_artifacts.")
+	flag.StringVar(&cfg.targetsJSON, "targets-json", "", "JSON array of builds to size-profile, or the path of a .json file holding one. Each entry has build, elf and optionally name, mem, membrowse, ld, defsym, toolchain_command and upload_artifacts.")
 	flag.StringVar(&cfg.kind, "kind", "package", "Granularity of the size tables: segment, section, symbol, package, file or line.")
 	flag.String("bindiff", "", "Deprecated and ignored: memci sizes binaries itself.")
 	flag.Float64Var(&cfg.tolBytes, "tol-bytes", 8, "Ignore B/op changes smaller than this many bytes. Allocation counts and binary sizes are always exact.")

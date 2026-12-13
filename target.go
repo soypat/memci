@@ -34,6 +34,11 @@ type target struct {
 	// Defsym defines symbols the script expects from the linker command line,
 	// as --defsym does: "__flash_size=2048K".
 	Defsym []string `json:"defsym"`
+	// ToolchainCommand is a shell command printing the name of what built the
+	// binary, such as "zig version", for its MemBrowse report. It runs as Build
+	// does, after it, in each checkout. Without one the report names the
+	// toolchain the binary records, if it records one memci knows.
+	ToolchainCommand string `json:"toolchain_command"`
 	// UploadArtifacts names the files of this target kept as workflow
 	// artifacts, copied to -artifacts-dir: "elf" for the base and head
 	// binaries.
@@ -70,6 +75,9 @@ func parseTargets(raw string) ([]target, error) {
 		t := &out[i]
 		if len(t.Defsym) > 0 && t.LD == "" {
 			return nil, fmt.Errorf("target %q: defsym defines symbols of a linker script, and there is no ld", t.Name)
+		}
+		if t.ToolchainCommand != "" && !t.Membrowse {
+			return nil, fmt.Errorf("target %q: toolchain_command names the toolchain in a MemBrowse report, and membrowse is not set", t.Name)
 		}
 		for _, name := range t.UploadArtifacts {
 			if name != "elf" {
@@ -162,6 +170,24 @@ func (t target) elfPath(dir string) string {
 func build(cfg config, t target, dir string) error {
 	_, err := commandEnv(cfg, dir, []string{"sh", "-c", t.Build}, []string{buildGOFLAGS()})
 	return err
+}
+
+// maxToolchain bounds the name a toolchain command prints.
+const maxToolchain = 256
+
+// toolchain runs t's toolchain command in one checkout, with the environment
+// its build had, and returns the one line it prints.
+func toolchain(cfg config, t target, dir string) (string, error) {
+	out, err := commandEnv(cfg, dir, []string{"sh", "-c", t.ToolchainCommand}, []string{buildGOFLAGS()})
+	if err != nil {
+		return "", err
+	}
+	name := strings.TrimSpace(string(out))
+	if !printable(name, maxToolchain) {
+		return "", fmt.Errorf("toolchain_command %q printed %q: want one line of at most %d bytes",
+			t.ToolchainCommand, truncate(name, 64), maxToolchain)
+	}
+	return name, nil
 }
 
 // buildGOFLAGS returns the GOFLAGS every build runs with. The checkouts differ

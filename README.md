@@ -268,6 +268,17 @@ jobs:
             ]
 ```
 
+| field | |
+|---|---|
+| `build` | Shell command, run from the root of each checkout. |
+| `elf` | Where `build` leaves the binary, relative to the checkout unless absolute. |
+| `name` | Label in the report. Defaults to the ELF's base name. |
+| `mem` | Measure the loadable image plus `.bss` instead of the file. |
+| `membrowse` | Make a [MemBrowse](#membrowse) report of the head build. |
+| `ld`, `defsym` | Linker script and `--defsym` values; see [memory regions](#memory-regions). |
+| `toolchain_command` | Shell command printing the toolchain's name for the MemBrowse report, one line, such as `echo zig-$(zig version)`. Run like `build`. Without it the name is read from the binary. |
+| `upload_artifacts` | Files to keep; see [artifacts](#artifacts). |
+
 Once that list grows past a couple of entries it reads better in a file, which
 also lets a PR change what is measured in the same commit that needs it:
 
@@ -352,8 +363,9 @@ report of its head build. memci keeps it in `memci.json`, and
   placed in them, every function, data object and linker-defined symbol (such
   as `__isr_vector`), and the program headers. A symbol's address is its ELF
   value, odd for an ARM Thumb function, as the MemBrowse CLI reports it.
-  It names the toolchain the binary records: TinyGo's version from `.comment`
-  (`tinygo-0.45.0`), or Go's from `.go.buildinfo` (`go-1.26.0`).
+  It names the toolchain: what the target's `toolchain_command` prints, or else
+  the one the binary records, TinyGo's version from `.comment`
+  (`tinygo-0.45.0`) or Go's from `.go.buildinfo` (`go-1.26.0`).
   Functions carry the source file and line the DWARF line table gives them,
   named the same on every machine: relative to the checkout
   (`internal/jsonx/jsonx.go`), by import path for Go's and TinyGo's sources

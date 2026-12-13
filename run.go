@@ -313,11 +313,15 @@ func cutAffixes(s, prefix, suffix string) (string, bool) {
 
 // validTargetName reports whether name can be a target's name, the portal's
 // target_name: short, and of no control character.
-func validTargetName(name string) bool {
-	if name == "" || len(name) > maxTargetName {
+func validTargetName(name string) bool { return printable(name, maxTargetName) }
+
+// printable reports whether s is a nonempty line of at most max bytes, of no
+// control character.
+func printable(s string, max int) bool {
+	if s == "" || len(s) > max {
 		return false
 	}
-	for _, r := range name {
+	for _, r := range s {
 		if r < ' ' || r == 0x7f {
 			return false
 		}
