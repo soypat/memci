@@ -47,7 +47,7 @@ runs:
       run: |
         set -euo pipefail
         report="${RUNNER_TEMP}/memci/memci-report.md"
-        # A -membrowse-only run makes MemBrowse reports and no memci report.
+        # A -head-only run makes MemBrowse reports and no memci report.
         if [ ! -f "$report" ] && [ -d "${RUNNER_TEMP}/memci/memci-membrowse" ]; then
           echo "MemBrowse reports only; no memci report to comment."
           exit 0

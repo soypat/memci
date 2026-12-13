@@ -48,7 +48,7 @@ func newMBWriter(cfg config) (*mbWriter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading %s's commit: %w", cfg.headRef, err)
 	}
-	w.meta = membrowse.Metadata{Git: git, Identical: cfg.membrowseIdentical}
+	w.meta = membrowse.Metadata{Git: git, Identical: cfg.identical}
 	if info, ok := debug.ReadBuildInfo(); ok {
 		w.meta.AnalysisVersion = info.Main.Version
 	}
@@ -56,7 +56,7 @@ func newMBWriter(cfg config) (*mbWriter, error) {
 }
 
 // report writes the report of a target's head build, the binary at headPath.
-// With -membrowse-identical the report says the footprint is its parent's and
+// With -identical the report says the footprint is its parent's and
 // carries no analysis, and the binary is not read: headPath may be "".
 func (w *mbWriter) report(cfg config, t target, headPath string) error {
 	if w.target == "" {
@@ -349,23 +349,23 @@ func changeRows(target string, c *membrowse.ChangeSet) []Row {
 	return rows
 }
 
-// membrowseOnly is memci -membrowse-only: it writes the MemBrowse upload bodies
+// reportHeadOnly is memci -head-only: it writes the MemBrowse upload bodies
 // of the -head checkout and nothing else. Only the targets with
 // "membrowse": true are built, and the benchmarks named by -bench run once, for
 // metrics.json. There is no base to build or diff against and no report.
 //
-// With -membrowse-identical nothing is built at all: the reports carry no
+// With -identical nothing is built at all: the reports carry no
 // analysis.
-func membrowseOnly(cfg config) error {
+func reportHeadOnly(cfg config) error {
 	switch {
 	case cfg.membrowseDir == "":
-		return errors.New("-membrowse-only needs -membrowse-dir")
+		return errors.New("-head-only needs -membrowse-dir")
 	case cfg.baseDir != "":
-		return errors.New("-membrowse-only builds the -head checkout alone; -base has no use with it")
+		return errors.New("-head-only builds the -head checkout alone; -base has no use with it")
 	case cfg.out != "":
-		return errors.New("-membrowse-only writes no report; -o has no use with it")
+		return errors.New("-head-only writes no report; -o has no use with it")
 	case cfg.targets == "" && cfg.targetsJSON == "":
-		return errors.New("-membrowse-only: nothing to report: -targets and -targets-json are both empty")
+		return errors.New("-head-only: nothing to report: -targets and -targets-json are both empty")
 	}
 	dir, err := os.MkdirTemp("", "memci")
 	if err != nil {
@@ -378,7 +378,7 @@ func membrowseOnly(cfg config) error {
 	}
 	targets = slices.DeleteFunc(targets, func(t target) bool { return !t.Membrowse })
 	if len(targets) == 0 {
-		return errors.New(`-membrowse-only: no target has "membrowse": true`)
+		return errors.New(`-head-only: no target has "membrowse": true`)
 	}
 	mb, err := newMBWriter(cfg)
 	if err != nil {
@@ -386,7 +386,7 @@ func membrowseOnly(cfg config) error {
 	}
 	for _, t := range targets {
 		var headPath string
-		if !cfg.membrowseIdentical {
+		if !cfg.identical {
 			if err := build(cfg, t, cfg.headDir); err != nil {
 				return fmt.Errorf("building %s at %s: %w", t.Name, cfg.headRef, err)
 			}

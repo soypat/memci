@@ -32,7 +32,7 @@ inputs:
       With a file, a target the base revision's copy of it does not list is
       built on the head only and reported as new.
     default: ""
-  membrowse-only:
+  head-only:
     description: |
       "true" makes MemBrowse reports of this checkout and nothing else: the
       targets with "membrowse": true are built once, with no base revision,
@@ -42,7 +42,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - if: inputs.membrowse-only != 'true'
+    - if: inputs.head-only != 'true'
       shell: bash
       env:
         BASE: ${{ github.event.pull_request.base.ref || github.event.repository.default_branch }}
@@ -107,8 +107,8 @@ runs:
           -membrowse-dir "${RUNNER_TEMP}/memci-membrowse" \
           ${ARGS} -o "${RUNNER_TEMP}/memci-report.md"
 
-    # -membrowse-only: the head checkout alone, for its MemBrowse reports.
-    - if: inputs.membrowse-only == 'true'
+    # -head-only: the head checkout alone, for its MemBrowse reports.
+    - if: inputs.head-only == 'true'
       shell: bash
       env:
         HEAD: ${{ github.head_ref || github.ref_name }}
@@ -123,14 +123,14 @@ runs:
         else
           TARGET_ARGS+=(-targets ./...)
         fi
-        "${RUNNER_TEMP}/memci" -membrowse-only -head-ref "${HEAD}" \
+        "${RUNNER_TEMP}/memci" -head-only -head-ref "${HEAD}" \
           ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} \
           -artifacts-dir "${RUNNER_TEMP}/memci-artifacts" \
           -membrowse-dir "${RUNNER_TEMP}/memci-membrowse" \
           ${ARGS}
         echo "memci made MemBrowse reports only; there is no diff to show." >> "${GITHUB_STEP_SUMMARY}"
 
-    - if: always() && inputs.membrowse-only != 'true'
+    - if: always() && inputs.head-only != 'true'
       shell: bash
       run: |
         # memci may have failed before writing anything. The step that failed

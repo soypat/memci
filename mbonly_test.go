@@ -8,24 +8,24 @@ import (
 	"testing"
 )
 
-// onlyConfig is -membrowse-only over the httpsrv head fixture, copied into a
+// onlyConfig is -head-only over the httpsrv head fixture, copied into a
 // repository of its own. No bindiff is needed: nothing is diffed.
 func onlyConfig(t *testing.T) config {
 	t.Helper()
 	cfg := config{
-		membrowseOnly: true,
-		headRef:       "pr",
-		count:         "1",
-		benchtime:     "500x",
-		testTimeout:   "5m",
-		membrowseDir:  t.TempDir(),
+		headOnly:     true,
+		headRef:      "pr",
+		count:        "1",
+		benchtime:    "500x",
+		testTimeout:  "5m",
+		membrowseDir: t.TempDir(),
 	}
 	cfg.headDir = gitFixture(t, cfg)
 	return cfg
 }
 
 // gitFixture copies the httpsrv head fixture into a fresh repository with one
-// commit, the checkout -membrowse-only reads its git metadata from.
+// commit, the checkout -head-only reads its git metadata from.
 func gitFixture(t *testing.T, cfg config) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -61,7 +61,7 @@ func readUploadBody(t *testing.T, dir, target string) (identical bool, analysis 
 }
 
 func TestMembrowseOnlyFlags(t *testing.T) {
-	base := config{membrowseOnly: true, membrowseDir: "x", targetsJSON: "[]", headDir: "."}
+	base := config{headOnly: true, membrowseDir: "x", targetsJSON: "[]", headDir: "."}
 	for _, tc := range []struct {
 		name string
 		edit func(*config)
@@ -74,7 +74,7 @@ func TestMembrowseOnlyFlags(t *testing.T) {
 	} {
 		cfg := base
 		tc.edit(&cfg)
-		if err := membrowseOnly(cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
+		if err := reportHeadOnly(cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: got %v, want an error saying %q", tc.name, err, tc.want)
 		}
 	}
@@ -93,12 +93,12 @@ func TestMembrowseOnly(t *testing.T) {
 	// fail.
 	cfg.targetsJSON = `[{"name": "srv", "build": "go build -o srv.elf .", "elf": "srv.elf", "membrowse": true},
 		{"name": "other", "build": "false", "elf": "other.elf"}]`
-	if err := membrowseOnly(cfg); err != nil {
+	if err := reportHeadOnly(cfg); err != nil {
 		t.Fatal(err)
 	}
 	checkMembrowseDir(t, cfg.membrowseDir, "srv", `"BenchmarkGreet allocs/op"`)
 	if identical, _ := readUploadBody(t, cfg.membrowseDir, "srv"); identical {
-		t.Error("report marked identical without -membrowse-identical")
+		t.Error("report marked identical without -identical")
 	}
 	if _, err := os.Stat(filepath.Join(cfg.membrowseDir, "other.upload.json")); err == nil {
 		t.Error("a body for a target without membrowse")
@@ -108,10 +108,10 @@ func TestMembrowseOnly(t *testing.T) {
 // TestMembrowseOnlyIdentical marks the report identical and builds nothing.
 func TestMembrowseOnlyIdentical(t *testing.T) {
 	cfg := onlyConfig(t)
-	cfg.membrowseIdentical = true
-	// A build that fails: -membrowse-identical must not run it.
+	cfg.identical = true
+	// A build that fails: -identical must not run it.
 	cfg.targetsJSON = `[{"name": "srv", "build": "false", "elf": "srv.elf", "membrowse": true}]`
-	if err := membrowseOnly(cfg); err != nil {
+	if err := reportHeadOnly(cfg); err != nil {
 		t.Fatal(err)
 	}
 	identical, analysis := readUploadBody(t, cfg.membrowseDir, "srv")
