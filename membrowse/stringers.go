@@ -17,16 +17,17 @@ func _() {
 	_ = x[ErrAncestryFull-7]
 	_ = x[ErrNoLoadedSections-8]
 	_ = x[ErrNoProgress-9]
+	_ = x[ErrNoReport-10]
 }
 
-const _mbErr_name = "too many metrics for one requestmetric name empty or too longmetric unit too longmetric value not finitemetric named twice in one requestmalformed commit hashancestry already holds the most commits the portal acceptsbinary has no loaded sectionsline table unit did not advance"
+const _mbErr_name = "too many metrics for one requestmetric name empty or too longmetric unit too longmetric value not finitemetric named twice in one requestmalformed commit hashancestry already holds the most commits the portal acceptsbinary has no loaded sectionsline table unit did not advanceMemBrowse has no report for the commit"
 
-var _mbErr_index = [...]uint16{0, 32, 61, 81, 104, 137, 158, 216, 245, 276}
+var _mbErr_index = [...]uint16{0, 32, 61, 81, 104, 137, 158, 216, 245, 276, 314}
 
 func (i mbErr) String() string {
-	idx := int(i) - 1
-	if i < 1 || idx >= len(_mbErr_index)-1 {
+	if i < 1 || i > 10 {
 		return "mbErr(" + strconv.FormatInt(int64(i), 10) + ")"
 	}
+	idx := uint64(i) - 1
 	return _mbErr_name[_mbErr_index[idx]:_mbErr_index[idx+1]]
 }

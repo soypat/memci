@@ -81,19 +81,24 @@ type ChangeSet struct {
 }
 
 // Change is one item's new values. A modified or moved item also has Old.
+// A region's change carries its usage in UsedSize and LimitSize rather than
+// Size.
 type Change struct {
-	Name    string     `json:"name"`
-	Region  string     `json:"region"`
-	Address uint64     `json:"address"`
-	Size    int64      `json:"size"`
-	Old     *ChangeOld `json:"old"`
+	Name      string     `json:"name"`
+	Region    string     `json:"region"`
+	Address   uint64     `json:"address"`
+	Size      int64      `json:"size"`
+	UsedSize  int64      `json:"used_size"`
+	LimitSize int64      `json:"limit_size"`
+	Old       *ChangeOld `json:"old"`
 }
 
 // ChangeOld holds the old values of what changed; the rest are nil.
 type ChangeOld struct {
-	Size    *int64  `json:"size"`
-	Address *uint64 `json:"address"`
-	Region  *string `json:"region"`
+	Size     *int64  `json:"size"`
+	UsedSize *int64  `json:"used_size"` // A region's.
+	Address  *uint64 `json:"address"`
+	Region   *string `json:"region"`
 }
 
 // MetricsResult is the data of a reply to a [MetricsRequest].

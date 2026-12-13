@@ -1,0 +1,31 @@
+{{- /*
+The membrowse tool's default_comment.j2, ported to text/template: its output
+is the same, byte for byte. Jinja2 drops a line that holds only a block tag,
+and the newline after a block tag ending a line; here the actions trim their
+own whitespace instead.
+*/ -}}
+{{- if .HasAlerts -}}
+> :warning: **Memory limits exceeded** - see details below
+
+{{ end -}}
+{{- range $t := .Targets -}}
+{{- if or $t.HasChanges $t.HasAlerts -}}
+### {{if $t.ComparisonURL}}[{{$t.Name}}]({{$t.ComparisonURL}}){{else}}{{$t.Name}}{{end}}
+{{range $r := $t.Regions}}  - **{{$r.Name}}**: {{with index $t.SectionsByRegion $r.Name}}{{range $i, $s := .}}{{if $i}}, {{end}}{{$s.Name}} {{$s.DeltaStr}} B{{end}} {{else}}{{$r.DeltaStr}} B {{end -}}
+({{$r.DeltaPctStr}}{{if gt $r.LimitSize 0}}, {{commas $r.UsedSize}} B / {{commas $r.LimitSize}} B, total: {{round $r.UtilizationPct}}% used{{else}}, {{commas $r.UsedSize}} B{{end}})
+{{end}}
+{{- if $t.HasAlerts}}
+**Limits exceeded:**
+{{$budget := ""}}{{range $a := $t.Alerts}}{{if ne $budget $a.BudgetName}}{{$budget = $a.BudgetName}}  - **{{$a.BudgetName}}**:
+{{end}}    - {{$a.Region}}: {{if $a.IsGrowth}}+{{commas $a.Usage}} B growth{{else}}{{commas $a.Usage}} B{{end}} (limit {{commas $a.Limit}} B, exceeded by {{commas $a.Exceeded}} B)
+{{end}}
+{{end -}}
+{{- end -}}
+{{- end -}}
+{{- $unchanged := false}}{{range .Targets}}{{if not (or .HasChanges .HasAlerts)}}{{$unchanged = true}}{{end}}{{end -}}
+{{- if $unchanged}}
+*No memory changes detected for:*
+{{range .Targets}}{{if not (or .HasChanges .HasAlerts)}}{{if .ComparisonURL}}- [{{.Name}}]({{.ComparisonURL}})
+{{else}}- {{.Name}}
+{{end}}{{end}}{{end}}
+{{- end}}

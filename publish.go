@@ -346,6 +346,13 @@ func publish(cfg config, out io.Writer) error {
 	} else if os.Getenv("GITHUB_ACTIONS") == "true" {
 		return errors.New("-membrowse-upload runs in GitHub Actions only from a workflow_run job, which runs no PR code; use memci/publish")
 	}
+	var comment *commenter
+	if cfg.membrowseComment != "" {
+		var err error
+		if comment, err = newCommenter(cfg); err != nil {
+			return err
+		}
+	}
 	files, err := uploadFiles(cfg.membrowseUpload)
 	if err != nil {
 		return err
@@ -371,8 +378,35 @@ func publish(cfg config, out io.Writer) error {
 			errs = append(errs, fmt.Errorf("%s: %w", filepath.Base(f.path), err))
 		}
 	}
-	return errors.Join(errs...)
+	// The comment summarizes the reports the portal now holds, so it waits
+	// for the uploads, and is written if any of them went through.
+	if comment != nil && !u.commit.IsZero() {
+		if err := comment.write(&u); err != nil {
+			errs = append(errs, fmt.Errorf("MemBrowse comment: %w", err))
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	if cfg.membrowseFailOnAlerts && u.alerts {
+		return exitError{code: exitAlerts, err: errors.New("a MemBrowse budget is exceeded")}
+	}
+	return nil
 }
+
+// exitAlerts is the exit status of an upload that went through but exceeds a
+// MemBrowse budget, with -membrowse-fail-on-alerts: the membrowse tool's, so
+// a workflow tells it from an error, 1, as with the tool.
+const exitAlerts = 3
+
+// exitError is an error memci exits with a status of its own for.
+type exitError struct {
+	code int
+	err  error
+}
+
+func (e exitError) Error() string { return e.err.Error() }
+func (e exitError) Unwrap() error { return e.err }
 
 type uploader struct {
 	client internal.HTTPClient
@@ -380,6 +414,10 @@ type uploader struct {
 	out    io.Writer
 	sleep  func(time.Duration)
 	resp   []byte
+	// commit is what the first report that went through was filed under,
+	// which the comment summarizes.
+	commit membrowse.Hash
+	alerts bool // A report that went through exceeds a budget.
 }
 
 // send checks, rewrites and posts one body, and reports what the portal said.
@@ -416,6 +454,12 @@ func (u *uploader) send(f uploadFile, id *identity) error {
 		return err
 	}
 	d := &r.Data
+	if u.commit.IsZero() {
+		u.commit = bodyCommit(body)
+	}
+	if d.Alerts.Exceeded() {
+		u.alerts = true
+	}
 	switch {
 	case d.Deferred():
 		fmt.Fprintf(u.out, "memci: report of %q queued: %q\n", target, d.Reason)
@@ -451,11 +495,33 @@ func (u *uploader) result(status int, resp []byte, success *bool, msg *string, d
 	return nil
 }
 
+// bodyCommit returns the commit a checked upload body is filed under.
+func bodyCommit(body []byte) membrowse.Hash {
+	var b struct {
+		Metadata struct {
+			Git struct {
+				Commit string `json:"commit_hash"`
+			} `json:"git"`
+		} `json:"metadata"`
+	}
+	if jsonx.Decode(body, &b, 0) != nil {
+		return membrowse.Hash{}
+	}
+	h, _ := membrowse.ParseHash(b.Metadata.Git.Commit)
+	return h
+}
+
 // post sends body to path, trying again while the portal is busy or
 // unreachable, and returns the last response.
 func (u *uploader) post(path string, body []byte) (status int, resp []byte, err error) {
+	return u.request("POST", path, body)
+}
+
+// request makes a request of target, a path and query, trying again as post
+// does.
+func (u *uploader) request(method, target string, body []byte) (status int, resp []byte, err error) {
 	for try := 0; ; try++ {
-		status, resp, err = u.try(path, body)
+		status, resp, err = u.try(method, target, body)
 		retry := err != nil || status == 429 || status == 502 || status == 503 || status == 504
 		if !retry || try == len(retryWaits) {
 			return status, resp, err
@@ -464,19 +530,21 @@ func (u *uploader) post(path string, body []byte) (status int, resp []byte, err 
 		if err != nil {
 			why = err.Error()
 		}
-		fmt.Fprintf(u.out, "memci: %s: %s; trying again in %v\n", path, why, retryWaits[try])
+		fmt.Fprintf(u.out, "memci: %s: %s; trying again in %v\n", target, why, retryWaits[try])
 		u.client.Close()
 		u.sleep(retryWaits[try])
 	}
 }
 
-func (u *uploader) try(path string, body []byte) (int, []byte, error) {
+func (u *uploader) try(method, target string, body []byte) (int, []byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	c := &u.client
-	c.NewRequest("POST", path)
-	if !c.SetHeader("Content-Type", "application/json") || !c.SetHeader("Authorization", "Bearer "+u.key) ||
-		!c.SetHeader("User-Agent", "memci") {
+	c.NewRequest(method, target)
+	if body != nil && !c.SetHeader("Content-Type", "application/json") {
+		return 0, nil, internal.ErrRequestTooLarge
+	}
+	if !c.SetHeader("Authorization", "Bearer "+u.key) || !c.SetHeader("User-Agent", "memci") {
 		return 0, nil, internal.ErrRequestTooLarge
 	}
 	status, err := c.Do(ctx, body)

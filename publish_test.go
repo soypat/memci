@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -370,6 +371,110 @@ func TestPublishPortalErrors(t *testing.T) {
 		}
 		if strings.Contains(err.Error()+out.String(), testKey) {
 			t.Error("the key was printed")
+		}
+	}
+}
+
+func summaryBody(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", "membrowse-comment", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestPublishComment(t *testing.T) {
+	alerts := `{"success": true, "data": {"alerts": {"budgets": [{"budget_name": "b", "exceeded_regions": ["FLASH"]}]}}}`
+	for _, c := range []struct {
+		name       string
+		cfg        func(cfg *config)
+		upload     string
+		summary    int
+		body       string
+		want       string // Golden comment file; "" for none written.
+		updateOnly bool
+		exit       int
+	}{
+		{name: "default", upload: `{"success": true}`, summary: 200, body: summaryBody(t, "summary.json"), want: "comment.md"},
+		{name: "no footer", cfg: func(cfg *config) { cfg.membrowseNoFooter = true },
+			upload: `{"success": true}`, summary: 200, body: summaryBody(t, "summary-noalerts.json"), want: "comment-noalerts-nofooter.md"},
+		{name: "below threshold", cfg: func(cfg *config) { cfg.membrowseMinChange = "1MB" },
+			upload: `{"success": true}`, summary: 200, body: summaryBody(t, "summary-noalerts.json"), want: "comment-noalerts.md", updateOnly: true},
+		{name: "alerts reach any threshold", cfg: func(cfg *config) { cfg.membrowseMinChange = "1MB" },
+			upload: `{"success": true}`, summary: 200, body: summaryBody(t, "summary.json"), want: "comment.md"},
+		{name: "alerts warn", upload: alerts, summary: 200, body: summaryBody(t, "summary.json"), want: "comment.md"},
+		{name: "alerts fail", cfg: func(cfg *config) { cfg.membrowseFailOnAlerts = true },
+			upload: alerts, summary: 200, body: summaryBody(t, "summary.json"), want: "comment.md", exit: exitAlerts},
+		{name: "no report", upload: `{"success": true}`, summary: 404, body: `{"success": false, "error": "No reports found for commit"}`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := &portal{
+				statuses: map[string][]int{"/upload": {200}, "/metrics": {200}, "/summary": {c.summary}},
+				bodies:   map[string]string{"/upload": c.upload, "/metrics": `{"success": true}`, "/summary": c.body},
+			}
+			srv := httptest.NewServer(p)
+			defer srv.Close()
+			publishEnv(t, runEvent(t, "pull_request", "owner/repo", pr(7)))
+			path := filepath.Join(t.TempDir(), "comment.md")
+			// A stale marker from an earlier run must not survive.
+			writeFiles(t, filepath.Dir(path), map[string]string{"comment.md" + updateOnlySuffix: ""})
+			cfg := config{membrowseUpload: bodiesDir(t), membrowseURL: srv.URL, membrowseComment: path}
+			if c.cfg != nil {
+				c.cfg(&cfg)
+			}
+			var out bytes.Buffer
+			err := publish(cfg, &out)
+			var ec exitError
+			switch {
+			case c.exit == 0 && err != nil:
+				t.Fatalf("%v\n%s", err, out.String())
+			case c.exit != 0 && (!errors.As(err, &ec) || ec.code != c.exit):
+				t.Fatalf("error %v, want exit status %d", err, c.exit)
+			}
+			last := p.reqs[len(p.reqs)-1]
+			if last.Method != "GET" || last.URL.Path != "/summary" || last.URL.RawQuery != "commit="+headSHA+"&files=true" ||
+				last.Header.Get("Authorization") != "Bearer "+testKey || last.Header.Get("Content-Type") != "" {
+				t.Errorf("last request %s %s", last.Method, last.URL)
+			}
+			got, err := os.ReadFile(path)
+			if c.want == "" {
+				if err == nil {
+					t.Errorf("a comment was written:\n%s", got)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			} else if want := summaryBody(t, c.want); string(got) != want {
+				t.Errorf("comment:\n%s\nwant %s:\n%s", got, c.want, want)
+			}
+			if _, err := os.Stat(path + updateOnlySuffix); (err == nil) != c.updateOnly {
+				t.Errorf("update-only marker: %v, want present %v", err, c.updateOnly)
+			}
+			if strings.Contains(out.String(), testKey) {
+				t.Error("the key was printed")
+			}
+		})
+	}
+}
+
+// TestPublishCommentOptions checks bad options fail before anything is sent.
+func TestPublishCommentOptions(t *testing.T) {
+	bad := filepath.Join(t.TempDir(), "bad.tmpl")
+	writeFiles(t, filepath.Dir(bad), map[string]string{"bad.tmpl": "{{range}}"})
+	for _, cfg := range []config{
+		{membrowseComment: "c.md", membrowseMinChange: "5 parsecs"},
+		{membrowseComment: "c.md", membrowseTemplate: bad},
+		{membrowseComment: "c.md", membrowseTemplate: filepath.Join(t.TempDir(), "missing.tmpl")},
+	} {
+		p := &portal{statuses: map[string][]int{"/upload": {200}}, bodies: map[string]string{"/upload": `{"success": true}`}}
+		srv := httptest.NewServer(p)
+		publishEnv(t, runEvent(t, "push", "owner/repo"))
+		cfg.membrowseUpload, cfg.membrowseURL = bodiesDir(t), srv.URL
+		var out bytes.Buffer
+		err := publish(cfg, &out)
+		srv.Close()
+		if err == nil || len(p.reqs) != 0 {
+			t.Errorf("%+v: %v after %d requests", cfg, err, len(p.reqs))
 		}
 	}
 }

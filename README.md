@@ -322,6 +322,11 @@ go run github.com/soypat/memci@latest -base /tmp/base -targets ./cmd/...
 | `-artifacts-dir` | | Copy the files each target's `upload_artifacts` names here, a directory per target. The action sets it. |
 | `-membrowse-upload` | | Send the bodies `-membrowse-dir` wrote to this directory to MemBrowse, and do nothing else. The key is read from `MEMBROWSE_API_KEY`. |
 | `-membrowse-url` | `https://api.membrowse.com` | MemBrowse origin for `-membrowse-upload`. |
+| `-membrowse-comment` | | With `-membrowse-upload`, write the [MemBrowse comment](#the-membrowse-comment) of the uploaded commit to this file. |
+| `-membrowse-comment-template` | | Go template for that comment's body. |
+| `-membrowse-no-footer` | `false` | Leave the MemBrowse footer out of that comment. |
+| `-membrowse-min-change` | | Mark that comment as only updating an existing one, by a `.update-only` file beside it, unless a region changed by at least this much or a budget is exceeded. |
+| `-membrowse-fail-on-alerts` | `false` | With `-membrowse-upload`, exit with status 3 when a report exceeds a MemBrowse budget. |
 
 `-kind` is worth tuning to the binary. For firmware, `segment` is the flash
 footprint and `package` explains it. For host binaries much of the file is
@@ -405,3 +410,35 @@ have. Outside GitHub Actions, `MEMBROWSE_API_KEY=… memci -membrowse-upload DIR
 sends a directory's bodies as they are. Inside GitHub Actions memci uploads only
 from a `workflow_run` job, so a measuring job cannot be made to send the key
 along with what it measured.
+
+### The MemBrowse comment
+
+On a pull request, memci/publish also posts the MemBrowse memory report: after
+the uploads, memci asks MemBrowse for the summary of the head commit and writes
+the comment the [membrowse](https://github.com/membrowse/membrowse-action) tool's
+comment action posts, byte for byte, which memci/publish then posts or updates in
+place. It is a comment of its own, beside memci's report, and it carries the
+tool's marker, so either updates the comment the other posted. memci's own
+report and comment are unchanged.
+
+| Input | Default | |
+|---|---|---|
+| `membrowse-comment` | `true` | `false` skips the comment. |
+| `membrowse-comment-template` | | Go `text/template` file for the comment's body, in place of the tool's default. |
+| `membrowse-comment-footer` | `true` | `false` leaves out the MemBrowse footer. |
+| `membrowse-min-change` | | Create a comment only when some region changed by at least this much, bytes (`512`, `2KB`, `1MB`) or percent of its previous use (`0.5%`), or a budget is exceeded. An existing comment is still updated. |
+| `membrowse-fail-on-alerts` | `false` | Fail the job, with status 3 as the tool does, when an uploaded report exceeds a MemBrowse budget. Otherwise it is a warning. The comment is still posted. |
+
+A custom template gets the data the tool's templates get, with Go names:
+`.Targets`, `.HasAlerts`, `.FileChanges`, `.TargetsWithFileChanges` and
+`.DashboardURL`; each target has `.Name`, `.ComparisonURL`, `.Regions`,
+`.Sections`, `.SectionsByRegion`, `.Files`, `.Alerts`, `.HasChanges`,
+`.HasAlerts` and `.HasFileChanges`; a region has `.Name`, `.UsedSize`,
+`.LimitSize`, `.Delta`, `.DeltaStr`, `.DeltaPctStr` and `.UtilizationPct`.
+[membrowse/comment.go](membrowse/comment.go) documents them all, and
+[membrowse/comment.tmpl](membrowse/comment.tmpl) is the default as an example.
+The functions `commas` (`1,024`), `signed` (`+1,024`) and `round` stand in for
+the tool's Jinja2 filters; Jinja2 templates do not parse. Outside GitHub Actions
+the same options are memci's `-membrowse-comment`,
+`-membrowse-comment-template`, `-membrowse-no-footer`, `-membrowse-min-change`
+and `-membrowse-fail-on-alerts` flags, with `-membrowse-upload`.

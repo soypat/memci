@@ -60,6 +60,7 @@ const (
 	ErrAncestryFull     // ancestry already holds the most commits the portal accepts
 	ErrNoLoadedSections // binary has no loaded sections
 	ErrNoProgress       // line table unit did not advance
+	ErrNoReport         // MemBrowse has no report for the commit
 )
 
 // resize returns s with length n, reusing its memory when it already has room.

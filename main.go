@@ -59,11 +59,22 @@ type config struct {
 	membrowseUpload  string
 	membrowseURL     string
 	verbose          bool
+
+	// The MemBrowse comment and budget options of -membrowse-upload.
+	membrowseComment      string
+	membrowseTemplate     string
+	membrowseNoFooter     bool
+	membrowseMinChange    string
+	membrowseFailOnAlerts bool
 }
 
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "memci:", err)
+		var ec exitError
+		if errors.As(err, &ec) {
+			os.Exit(ec.code)
+		}
 		os.Exit(1)
 	}
 }
@@ -93,6 +104,11 @@ func run() error {
 	flag.StringVar(&cfg.artifactsDir, "artifacts-dir", "", "Copy the files each target's upload_artifacts names here, in a directory per target.")
 	flag.StringVar(&cfg.membrowseUpload, "membrowse-upload", "", "Send the MemBrowse bodies in this directory, which -membrowse-dir wrote, to the portal, and do nothing else. The API key is read from MEMBROWSE_API_KEY. In GitHub Actions only a workflow_run job may, as memci/publish does.")
 	flag.StringVar(&cfg.membrowseURL, "membrowse-url", membrowse.DefaultBaseURL, "MemBrowse portal origin for -membrowse-upload.")
+	flag.StringVar(&cfg.membrowseComment, "membrowse-comment", "", "With -membrowse-upload, write the pull request comment the membrowse tool posts for the uploaded commit to this file, from the portal's summary. memci/publish posts it.")
+	flag.StringVar(&cfg.membrowseTemplate, "membrowse-comment-template", "", "Go text/template for -membrowse-comment's body, in place of the membrowse tool's default.")
+	flag.BoolVar(&cfg.membrowseNoFooter, "membrowse-no-footer", false, "Leave the MemBrowse footer out of -membrowse-comment.")
+	flag.StringVar(&cfg.membrowseMinChange, "membrowse-min-change", "", "Mark -membrowse-comment as only updating an existing comment unless a region changed by at least this much, bytes (512, 2KB, 1MB) or percent of its previous use (0.5%), or a budget is exceeded.")
+	flag.BoolVar(&cfg.membrowseFailOnAlerts, "membrowse-fail-on-alerts", false, "With -membrowse-upload, exit with status 3 when an uploaded report exceeds a MemBrowse budget, as the membrowse tool does. By default it is a warning.")
 	flag.BoolVar(&cfg.verbose, "v", false, "Log each command as it runs.")
 	flag.Parse()
 

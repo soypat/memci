@@ -11,6 +11,10 @@ description: Post a memci report to its pull request, and upload the run's MemBr
 #     Runs from forks are skipped here and refused by memci, and memci files
 #     each report under the commit, branch and pull request GitHub's event
 #     names, not the ones the report claims.
+#   - On a pull request, memci then writes the MemBrowse comment the membrowse
+#     tool would post, from the portal's summary of the commit, and it is posted
+#     beside the memci report. memci holds the MemBrowse key and the posting
+#     step the GitHub token; neither sees the other.
 
 inputs:
   run-id:
@@ -24,6 +28,32 @@ inputs:
       MemBrowse API key, such as secrets.MEMBROWSE_API_KEY. Empty skips the
       upload. Runs from forks are never uploaded.
     default: ""
+  membrowse-comment:
+    description: |
+      With membrowse-api-key, post the MemBrowse memory report to the pull
+      request, as the membrowse tool's comment action does: one comment updated
+      in place. false skips it.
+    default: "true"
+  membrowse-comment-template:
+    description: |
+      Go text/template file in this repository for the MemBrowse comment's
+      body, in place of the membrowse tool's default. The README lists its data.
+    default: ""
+  membrowse-comment-footer:
+    description: Append the MemBrowse footer to the MemBrowse comment (true/false).
+    default: "true"
+  membrowse-min-change:
+    description: |
+      Only create a MemBrowse comment when some region changed by at least this
+      much: bytes ("512", "2KB", "1MB") or percent of its previous use ("0.5%").
+      Exceeded budgets always create one, and an existing comment is still
+      updated. Empty creates one for every pull request.
+    default: ""
+  membrowse-fail-on-alerts:
+    description: |
+      Fail the job when an uploaded report exceeds a MemBrowse budget, as the
+      membrowse tool does (true/false). By default it is a warning.
+    default: "false"
 
 runs:
   using: composite
@@ -80,6 +110,12 @@ runs:
       shell: bash
       env:
         MEMBROWSE_API_KEY: ${{ inputs.membrowse-api-key }}
+        EVENT: ${{ github.event.workflow_run.event }}
+        COMMENT: ${{ inputs.membrowse-comment }}
+        TEMPLATE: ${{ inputs.membrowse-comment-template }}
+        FOOTER: ${{ inputs.membrowse-comment-footer }}
+        MIN_CHANGE: ${{ inputs.membrowse-min-change }}
+        FAIL_ON_ALERTS: ${{ inputs.membrowse-fail-on-alerts }}
       run: |
         set -euo pipefail
         dir="${RUNNER_TEMP}/memci/memci-membrowse"
@@ -87,4 +123,54 @@ runs:
         # memci from this action's source, so the tool and the action version
         # cannot drift apart, built without the key in its environment.
         (cd "${GITHUB_ACTION_PATH}/.." && env -u MEMBROWSE_API_KEY go build -o "${RUNNER_TEMP}/memci-publish" .)
-        "${RUNNER_TEMP}/memci-publish" -membrowse-upload "$dir"
+        args=(-membrowse-upload "$dir")
+        if [ "$EVENT" = pull_request ] && [ "$COMMENT" != false ]; then
+          args+=(-membrowse-comment "${RUNNER_TEMP}/membrowse-comment.md")
+          [ -z "$TEMPLATE" ] || args+=(-membrowse-comment-template "$TEMPLATE")
+          [ "$FOOTER" != false ] || args+=(-membrowse-no-footer)
+          [ -z "$MIN_CHANGE" ] || args+=(-membrowse-min-change "$MIN_CHANGE")
+        fi
+        [ "$FAIL_ON_ALERTS" != true ] || args+=(-membrowse-fail-on-alerts)
+        "${RUNNER_TEMP}/memci-publish" "${args[@]}"
+
+    # Posted even when the upload failed the job on an exceeded budget, which
+    # the comment is there to show. memci wrote the file from the portal's
+    # reply; it is checked like the memci report before it is posted.
+    - if: >-
+        !cancelled() && inputs.membrowse-api-key != '' && inputs.membrowse-comment != 'false' &&
+        github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.head_repository.full_name == github.repository
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+        HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+        HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+      run: |
+        set -euo pipefail
+        comment="${RUNNER_TEMP}/membrowse-comment.md"
+        [ -f "$comment" ] || { echo "No MemBrowse comment to post."; exit 0; }
+        # The membrowse tool's marker, so either updates the comment the other
+        # posted.
+        marker='<!-- membrowse-pr-comment -->'
+        [ "$(head -n1 "$comment")" = "$marker" ] || { echo "::error::not a MemBrowse comment"; exit 1; }
+        [ "$(wc -c < "$comment")" -le 65536 ] || { echo "::error::MemBrowse comment too large to post"; exit 1; }
+
+        pr="${PR:-$(gh api -X GET "repos/${REPO}/pulls" \
+          -f state=open -f head="${HEAD_OWNER}:${HEAD_BRANCH}" \
+          --jq "map(select(.head.sha == \"${HEAD_SHA}\")) | .[0].number // empty")}"
+        [ -n "$pr" ] || { echo "::warning::No open PR for ${HEAD_SHA}; nothing to comment."; exit 0; }
+
+        id="$(gh api "repos/${REPO}/issues/${pr}/comments" --paginate \
+          --jq ".[] | select(.body | contains(\"${marker}\")) | .id" | head -n1)"
+        if [ -n "$id" ]; then
+          jq -n --rawfile body "$comment" '{body: $body}' |
+            gh api --method PATCH "repos/${REPO}/issues/comments/${id}" --input -
+        elif [ -f "${comment}.update-only" ]; then
+          echo "No region changed by at least membrowse-min-change and no budget is exceeded; not creating a MemBrowse comment."
+        else
+          jq -n --rawfile body "$comment" '{body: $body}' |
+            gh api --method POST "repos/${REPO}/issues/${pr}/comments" --input -
+        fi
