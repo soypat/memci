@@ -281,8 +281,9 @@ func TestEndToEndHeadOnly(t *testing.T) {
 }
 
 // TestEndToEndNoBase measures a shallow clone, as CI checks out, without a
-// base: every target is built once and every benchmark run once, nothing is
-// compared, and the MemBrowse report names the commit's own parent.
+// base: the targets with MemBrowse reports are built once, others not at all,
+// every benchmark runs once, nothing is compared, and the MemBrowse report
+// names the commit's own parent.
 func TestEndToEndNoBase(t *testing.T) {
 	if testing.Short() {
 		t.Skip("end to end test builds and benchmarks a checkout")
@@ -299,7 +300,9 @@ func TestEndToEndNoBase(t *testing.T) {
 	cfg.baseDir, cfg.headDir = "", filepath.Join(t.TempDir(), "head")
 	gitIn(t, ".", "clone", "-q", "--depth=1", "file://"+src, cfg.headDir)
 	cfg.targets = ""
-	cfg.targetsJSON = `[{"name": "srv", "build": "go build -o srv.elf .", "elf": "srv.elf", "membrowse": true}]`
+	// A build that fails: without a report to make, it must not run.
+	cfg.targetsJSON = `[{"name": "srv", "build": "go build -o srv.elf .", "elf": "srv.elf", "membrowse": true},
+		{"name": "other", "build": "false", "elf": "other.elf"}]`
 
 	r, report := measureRun(t, cfg)
 	if len(r.Targets) != 1 || !r.Targets[0].HeadOnly || r.Targets[0].Head == 0 || r.BaseRef != "" {
@@ -321,6 +324,12 @@ func TestEndToEndNoBase(t *testing.T) {
 	if !strings.Contains(got, "report of <code>pr</code>") || strings.Contains(got, "vs.") ||
 		!strings.Contains(got, "Measured without a base, so not compared: <code>srv</code> (") {
 		t.Errorf("report does not say srv was measured alone:\n%s", got)
+	}
+
+	// With no target to report, there is nothing to build.
+	cfg.targetsJSON = `[{"name": "other", "build": "false", "elf": "other.elf"}]`
+	if _, err := measure(cfg); err == nil || !strings.Contains(err.Error(), `"membrowse": true`) {
+		t.Errorf("error %v, want one saying no target has a MemBrowse report", err)
 	}
 }
 

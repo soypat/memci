@@ -317,7 +317,7 @@ go run github.com/soypat/memci@latest -base /tmp/base -targets ./cmd/...
 
 | flag | default | |
 |---|---|---|
-| `-base` | | Checkout to compare against. Without it the head is measured alone: each target built and each benchmark run once, nothing compared, as for a commit's MemBrowse reports. |
+| `-base` | | Checkout to compare against. Without it the head is measured alone, for a commit's MemBrowse reports: only targets with `"membrowse": true` are built, each benchmark runs once, and nothing is compared. |
 | `-head` | `.` | Checkout under test. |
 | `-targets` | | Package patterns to build with the host toolchain. Shorthand for one `go build` per main package. |
 | `-targets-json` | | The build list: a JSON array, or the path of a `.json` file holding one. Combines with `-targets`. |
@@ -334,7 +334,7 @@ go run github.com/soypat/memci@latest -base /tmp/base -targets ./cmd/...
 | `-o` | | Write the report here instead of stdout. |
 | `-data` | | Also write what was measured here, as JSON, for `-publish`. The action sets it. |
 | `-artifacts-dir` | | Copy the files each target's `upload_artifacts` names here, a directory per target. The action sets it. |
-| `-identical` | `false` | Mark every MemBrowse report identical to its parent's, for a commit no build depends on, such as a docs-only one: no analysis is sent, and MemBrowse reuses the parent's. Without `-base`, a target there for its report alone is not built. |
+| `-identical` | `false` | Mark every MemBrowse report identical to its parent's, for a commit no build depends on, such as a docs-only one: no analysis is sent, and MemBrowse reuses the parent's. Without `-base` nothing is built. |
 | `-publish` | | Render the report of the run `-data` wrote to this file, and do nothing else. With `MEMBROWSE_API_KEY` set, first [upload](#uploading) the run and link the reports. |
 | `-membrowse-url` | `https://api.membrowse.com` | MemBrowse origin for `-publish`. |
 

@@ -100,6 +100,12 @@ func targetsFor(cfg config, outDir string) ([]target, error) {
 		out = append(out, explicit...)
 	}
 	if cfg.baseDir == "" {
+		// Nothing is compared, so a target is built for its MemBrowse report
+		// alone.
+		out = slices.DeleteFunc(out, func(t target) bool { return !t.Membrowse })
+		if len(out) == 0 {
+			return nil, errors.New(`without -base only targets with "membrowse": true are built, and none has it`)
+		}
 		for i := range out {
 			out[i].headOnly = true
 		}

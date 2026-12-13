@@ -70,7 +70,7 @@ func main() {
 
 func run() error {
 	var cfg config
-	flag.StringVar(&cfg.baseDir, "base", "", "Directory holding the base revision's checkout. Without it the head is measured alone and nothing is compared.")
+	flag.StringVar(&cfg.baseDir, "base", "", "Directory holding the base revision's checkout. Without it the head is measured alone for its MemBrowse reports: nothing is compared, and only targets with \"membrowse\": true are built.")
 	flag.StringVar(&cfg.headDir, "head", ".", "Directory holding the revision under test.")
 	flag.StringVar(&cfg.baseRef, "base-ref", "base", "Label for the base revision in the report.")
 	flag.StringVar(&cfg.headRef, "head-ref", "head", "Label for the head revision in the report.")
@@ -93,7 +93,7 @@ func run() error {
 	flag.StringVar(&cfg.artifactsDir, "artifacts-dir", "", "Copy the files each target's upload_artifacts names here, in a directory per target.")
 	flag.StringVar(&cfg.publish, "publish", "", "Render the report of the run -data wrote to this file, and do nothing else. With MEMBROWSE_API_KEY set, first upload the run's MemBrowse reports and benchmark metrics, and link the reports. In GitHub Actions only a workflow_run job may upload, as memci/publish does.")
 	flag.StringVar(&cfg.membrowseURL, "membrowse-url", membrowse.DefaultBaseURL, "MemBrowse portal origin for -publish.")
-	flag.BoolVar(&cfg.identical, "identical", false, "Mark every MemBrowse report identical to its parent's, for a commit no build depends on, such as one changing docs alone: the reports carry no analysis, and a target built for its report alone, compared against nothing, is not built.")
+	flag.BoolVar(&cfg.identical, "identical", false, "Mark every MemBrowse report identical to its parent's, for a commit no build depends on, such as one changing docs alone: the reports carry no analysis. Without -base nothing is built.")
 	flag.BoolVar(&cfg.verbose, "v", false, "Log each command as it runs.")
 	flag.Parse()
 
