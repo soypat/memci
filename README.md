@@ -400,6 +400,13 @@ so:
   commit, branch, repository and pull request GitHub's event names rather than
   the ones the body claims.
 
+Each report also carries its commit's ancestry: up to 200 commits of its
+first-parent history, which MemBrowse uses to find a base past commits that
+were never measured. memci/publish collects it for the commit the report is
+filed under, from the job's own checkout deepened by a fetch of that commit
+with the job's token, or failing that from GitHub's API. Without it the report
+is uploaded all the same.
+
 memci/publish builds memci with the runner's Go, which GitHub-hosted runners
 have. Outside GitHub Actions, `MEMBROWSE_API_KEY=… memci -membrowse-upload DIR`
 sends a directory's bodies as they are. Inside GitHub Actions memci uploads only

@@ -181,9 +181,14 @@ func setString(obj map[string]json.RawMessage, key, value string) {
 	obj[key] = b
 }
 
-// rewriteUpload checks an /upload body and, with id, files it under id. It
+// rewriteUpload checks an /upload body and, with id, files it under id. With
+// ancestry, the first-parent line from id's commit, it replaces the body's. It
 // returns the body to send and its target's name.
-func rewriteUpload(body []byte, id *identity) ([]byte, string, error) {
+//
+// A line that does not start at the commit the body is filed under is left
+// out: the portal would ignore it anyway, and it is the measuring job's line
+// whenever a pull request run filed its merge commit's report under the head.
+func rewriteUpload(body []byte, id *identity, ancestry []string) ([]byte, string, error) {
 	top, err := object(body, "upload body", uploadKeys)
 	if err != nil {
 		return nil, "", err
@@ -236,6 +241,14 @@ func rewriteUpload(body []byte, id *identity) ([]byte, string, error) {
 			return nil, "", errors.New("metadata.git: ancestry is not a list of commit hashes")
 		}
 	}
+	if len(ancestry) > 0 {
+		if git["ancestry"], err = json.Marshal(ancestry); err != nil {
+			return nil, "", err
+		}
+	}
+	if !ancestryStartsAt(git["ancestry"], git["commit_hash"]) {
+		delete(git, "ancestry")
+	}
 	if ma, ok := top["memory_analysis"]; ok && !isObject(ma) {
 		return nil, "", errors.New("memory_analysis: not an object")
 	}
@@ -249,6 +262,17 @@ func rewriteUpload(body []byte, id *identity) ([]byte, string, error) {
 	// address too large for a float64 exact.
 	out, err := json.Marshal(top)
 	return out, target, err
+}
+
+// ancestryStartsAt reports whether the ancestry list raw, a list of commit
+// hashes, starts at commit, a JSON string holding one.
+func ancestryStartsAt(raw, commit json.RawMessage) bool {
+	var line []string
+	var c string
+	if json.Unmarshal(raw, &line) != nil || json.Unmarshal(commit, &c) != nil || len(line) == 0 {
+		return false
+	}
+	return strings.EqualFold(line[0], c)
 }
 
 // rewriteMetrics checks a /metrics body and, with id, files it under id's
@@ -355,6 +379,14 @@ func publish(cfg config, out io.Writer) error {
 		return nil
 	}
 	u := uploader{key: key, out: out, sleep: time.Sleep}
+	if id != nil && slices.ContainsFunc(files, func(f uploadFile) bool { return !f.metrics }) {
+		// Reports are filed under the event's commit, so their ancestry must
+		// start there; the measuring job's starts at what it checked out.
+		u.ancestry = newAncestrySource(id.repository, out).line(id.commit)
+		if len(u.ancestry) == 0 {
+			fmt.Fprintf(out, "memci: no ancestry for %s; reports go without it\n", id.commit)
+		}
+	}
 	u.client.Configure(internal.HTTPClientConfig{
 		RawBuf:         make([]byte, 32<<10),
 		NumHeaderKVCap: 64,
@@ -380,7 +412,14 @@ type uploader struct {
 	out    io.Writer
 	sleep  func(time.Duration)
 	resp   []byte
+	// ancestry is the first-parent line from the commit reports are filed
+	// under, or nil to keep each body's own where it starts there.
+	ancestry []string
 }
+
+// newAncestrySource makes the source of the ancestry -membrowse-upload sends.
+// Tests replace it.
+var newAncestrySource = sourceFromEnv
 
 // send checks, rewrites and posts one body, and reports what the portal said.
 func (u *uploader) send(f uploadFile, id *identity) error {
@@ -388,11 +427,14 @@ func (u *uploader) send(f uploadFile, id *identity) error {
 	if err != nil {
 		return err
 	}
-	path, rewrite := membrowse.PathUpload, rewriteUpload
+	var target string
+	path := membrowse.PathUpload
 	if f.metrics {
-		path, rewrite = membrowse.PathMetrics, rewriteMetrics
+		path = membrowse.PathMetrics
+		body, target, err = rewriteMetrics(body, id)
+	} else {
+		body, target, err = rewriteUpload(body, id, u.ancestry)
 	}
-	body, target, err := rewrite(body, id)
 	if err != nil {
 		return err
 	}

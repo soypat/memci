@@ -17,7 +17,10 @@ inputs:
     description: The workflow run that produced the report.
     required: true
   token:
-    description: Token with pull-requests write and actions read permission.
+    description: |
+      Token with pull-requests write, actions read and contents read
+      permission. Contents read lets the upload fetch the reported commit's
+      history for its ancestry.
     default: ${{ github.token }}
   membrowse-api-key:
     description: |
@@ -75,16 +78,20 @@ runs:
         fi
 
     # The key reaches only memci, which reads it from its environment. Expression
-    # string comparison ignores case, as GitHub's repository names do.
+    # string comparison ignores case, as GitHub's repository names do. The token
+    # lets memci fetch the reported commit's history into this job's checkout,
+    # or read it from the API, for each report's ancestry; it is passed to git
+    # by environment, never kept in the checkout's config.
     - if: inputs.membrowse-api-key != '' && github.event.workflow_run.head_repository.full_name == github.repository
       shell: bash
       env:
         MEMBROWSE_API_KEY: ${{ inputs.membrowse-api-key }}
+        GH_TOKEN: ${{ inputs.token }}
       run: |
         set -euo pipefail
         dir="${RUNNER_TEMP}/memci/memci-membrowse"
         [ -d "$dir" ] || { echo "No MemBrowse reports in this run; nothing to upload."; exit 0; }
         # memci from this action's source, so the tool and the action version
-        # cannot drift apart, built without the key in its environment.
-        (cd "${GITHUB_ACTION_PATH}/.." && env -u MEMBROWSE_API_KEY go build -o "${RUNNER_TEMP}/memci-publish" .)
+        # cannot drift apart, built without the key or token in its environment.
+        (cd "${GITHUB_ACTION_PATH}/.." && env -u MEMBROWSE_API_KEY -u GH_TOKEN go build -o "${RUNNER_TEMP}/memci-publish" .)
         "${RUNNER_TEMP}/memci-publish" -membrowse-upload "$dir"

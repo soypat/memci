@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -129,23 +130,47 @@ func TestRewriteUpload(t *testing.T) {
 		want map[string]any // Fields of git; nil value: absent.
 	}{
 		{"push", &push, map[string]any{"commit_hash": headSHA, "branch_name": "main", "repository": "owner/repo",
-			"base_commit_hash": mergeSHA, "pr_number": nil, "pr_name": nil, "commit_message": "m"}},
+			"base_commit_hash": mergeSHA, "pr_number": nil, "pr_name": nil, "commit_message": "m",
+			"ancestry": nil}}, // The body's starts at the merge commit, not the head.
 		{"pull request", &pull, map[string]any{"commit_hash": headSHA, "branch_name": "feature", "repository": "owner/repo",
-			"base_commit_hash": baseSHA, "pr_number": "7", "pr_name": "title"}},
-		{"local", nil, map[string]any{"commit_hash": mergeSHA, "branch_name": "spoofed", "pr_number": "999"}},
+			"base_commit_hash": baseSHA, "pr_number": "7", "pr_name": "title", "ancestry": nil}},
+		{"local", nil, map[string]any{"commit_hash": mergeSHA, "branch_name": "spoofed", "pr_number": "999",
+			"ancestry": []any{mergeSHA}}},
 	} {
-		out, target, err := rewriteUpload(body, c.id)
+		out, target, err := rewriteUpload(body, c.id, nil)
 		if err != nil || target != "pico" {
 			t.Fatalf("%s: %q, %v", c.name, target, err)
 		}
 		git := gitOf(t, out)
 		for k, want := range c.want {
-			if got, ok := git[k]; want == nil && ok || want != nil && got != want {
+			if got, ok := git[k]; want == nil && ok || want != nil && fmt.Sprint(got) != fmt.Sprint(want) {
 				t.Errorf("%s: %s = %v, want %v", c.name, k, got, want)
 			}
 		}
 		if !bytes.Contains(out, []byte(`"entry_point":18446744073709551615`)) {
 			t.Errorf("%s: the analysis did not pass through exactly", c.name)
+		}
+	}
+
+	// A line collected for the head replaces the body's; one that does not
+	// start at the commit filed is left out.
+	line := []string{headSHA, baseSHA}
+	for _, c := range []struct {
+		name string
+		id   *identity
+		line []string
+		want any
+	}{
+		{"collected", &pull, line, []any{headSHA, baseSHA}},
+		{"collected, local", nil, line, nil},
+		{"wrong start", &push, []string{baseSHA}, nil},
+	} {
+		out, _, err := rewriteUpload(body, c.id, c.line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := gitOf(t, out)["ancestry"]; fmt.Sprint(got) != fmt.Sprint(c.want) || ok != (c.want != nil) {
+			t.Errorf("%s: ancestry %v, want %v", c.name, got, c.want)
 		}
 	}
 
@@ -165,12 +190,12 @@ func TestRewriteUpload(t *testing.T) {
 		"null":            []byte(`null`),
 		"metadata absent": []byte(`{"memory_analysis":{}}`),
 	} {
-		if _, _, err := rewriteUpload(bad, &push); err == nil {
+		if _, _, err := rewriteUpload(bad, &push, nil); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
 	// Without an identity to impose, the body's commit must still be one.
-	if _, _, err := rewriteUpload(edit(`"commit_hash":"`+mergeSHA+`"`, `"commit_hash":"x"`), nil); err == nil {
+	if _, _, err := rewriteUpload(edit(`"commit_hash":"`+mergeSHA+`"`, `"commit_hash":"x"`), nil, nil); err == nil {
 		t.Error("bad commit_hash accepted")
 	}
 }
@@ -238,6 +263,23 @@ func publishEnv(t *testing.T, event string) {
 	waits := retryWaits
 	retryWaits = make([]time.Duration, len(waits))
 	t.Cleanup(func() { retryWaits = waits })
+	// No checkout and no API: a test reaches no remote for the ancestry.
+	stubAncestry(t, ancestrySource{dir: t.TempDir()})
+}
+
+// stubAncestry has -membrowse-upload collect ancestry from s, checking it is
+// asked about the event's repository.
+func stubAncestry(t *testing.T, s ancestrySource) {
+	t.Helper()
+	orig := newAncestrySource
+	newAncestrySource = func(repo string, out io.Writer) ancestrySource {
+		if repo != "owner/repo" {
+			t.Errorf("ancestry of %q, want the event's repository", repo)
+		}
+		s.out = out
+		return s
+	}
+	t.Cleanup(func() { newAncestrySource = orig })
 }
 
 func bodiesDir(t *testing.T) string {
@@ -263,6 +305,10 @@ func TestPublish(t *testing.T) {
 	srv := httptest.NewServer(p)
 	defer srv.Close()
 	publishEnv(t, runEvent(t, "pull_request", "owner/repo", pr(7)))
+	api := &githubAPI{order: []string{headSHA, baseSHA}, parents: map[string][]string{headSHA: {baseSHA}}, token: "gh-token"}
+	apiSrv := httptest.NewServer(api)
+	defer apiSrv.Close()
+	stubAncestry(t, ancestrySource{dir: t.TempDir(), api: apiSrv.URL, repo: "owner/repo", token: api.token})
 
 	var out bytes.Buffer
 	if err := publish(config{membrowseUpload: bodiesDir(t), membrowseURL: srv.URL}, &out); err != nil {
@@ -280,8 +326,12 @@ func TestPublish(t *testing.T) {
 			t.Errorf("request %d filed under %v, want the event's head %s", i, c, headSHA)
 		}
 	}
-	if g := gitOf(t, p.got[1]); g["pr_number"] != "7" || g["base_commit_hash"] != baseSHA || g["repository"] != "owner/repo" {
+	if g := gitOf(t, p.got[1]); g["pr_number"] != "7" || g["base_commit_hash"] != baseSHA || g["repository"] != "owner/repo" ||
+		fmt.Sprint(g["ancestry"]) != fmt.Sprint([]any{headSHA, baseSHA}) {
 		t.Errorf("upload git: %v", g)
+	}
+	if api.reqs == 0 {
+		t.Error("the ancestry was not collected")
 	}
 	text := out.String()
 	if strings.Contains(text, testKey) {
