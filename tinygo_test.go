@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/soypat/memci/footprint"
 )
 
 // TestTinyGoMainHost runs the firmware memci's CI sizes on the host, where its
@@ -82,6 +84,22 @@ func TestEndToEndTinyGo(t *testing.T) {
 		t.Errorf("regions %q", sized)
 	}
 	checkArtifacts(t, filepath.Join(cfg.artifactsDir, "pico"), "base-tinygo-main.elf", "head-tinygo-main.elf")
+	// Its base is the parent its report names, so the report is identical and
+	// carries no analysis. The head build, still at elf, analyzed as a target
+	// new on the head has one.
+	if !pico.Identical || pico.MemoryAnalysis != nil {
+		t.Errorf("identical %v with %d bytes of analysis; want identical to its base", pico.Identical, len(pico.MemoryAnalysis))
+	}
+	targets, err := parseTargets(string(list))
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets[0].headOnly = true
+	s := &sizer{kind: footprint.KindFile}
+	s.builder.GoRoots, s.builder.ModCache = toolchainRoots(cfg)
+	if *pico, err = s.measure(cfg, targets[0], "", elf); err != nil {
+		t.Fatal(err)
+	}
 
 	var up struct {
 		Analysis struct {

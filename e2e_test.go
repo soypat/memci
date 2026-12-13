@@ -194,7 +194,7 @@ func TestJSONTargetsUnflaggedWorktree(t *testing.T) {
 	cfg := fixtureConfig(t)
 	cfg.targets = ""
 	cfg.benchPattern = ""
-	cfg.targetsJSON = `[{"name": "srv", "build": "go build -o srv.elf .", "elf": "srv.elf"}]`
+	cfg.targetsJSON = `[{"name": "srv", "build": "go build -o srv.elf .", "elf": "srv.elf", "membrowse": true}]`
 
 	tmp := t.TempDir()
 	cfg.headDir = filepath.Join(tmp, "head")
@@ -218,6 +218,15 @@ func TestJSONTargetsUnflaggedWorktree(t *testing.T) {
 	r, _ := measureRun(t, cfg)
 	if len(r.Targets) != 1 || growth(r, 0) != 0 {
 		t.Fatalf("targets = %+v; same commit in a clone and a worktree must build identical", r.Targets)
+	}
+	// The report names the base measured against as its parent, and so is
+	// identical to it.
+	out, err := command(cfg, cfg.baseDir, []string{"git", "rev-parse", "HEAD"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base := strings.TrimSpace(string(out)); r.Git.Parent != base || !r.Targets[0].Identical {
+		t.Errorf("parent %s, identical %v; want the base %s, identical", r.Git.Parent, r.Targets[0].Identical, base)
 	}
 }
 

@@ -202,10 +202,7 @@ type sizer struct {
 	base, head         footprint.Analysis
 	baseProf, headProf footprint.Profile
 	diff               []footprint.Change
-	// baseIsParent is set when the base commit is the head's parent, which
-	// is when a MemBrowse report can be marked identical to it.
-	baseIsParent     bool
-	baseBuf, headBuf []byte // Encoded memory_analysis of each build.
+	baseBuf, headBuf   []byte // Encoded memory_analysis of each build.
 }
 
 // measureSize builds each target on both revisions and adds what each
@@ -218,16 +215,17 @@ func measureSize(cfg config, run *Run, kind footprint.Kind, targets []target, di
 		if err != nil {
 			return fmt.Errorf("reading %s's commit: %w", cfg.headRef, err)
 		}
-		run.Git = gitRunOf(&git)
+		// The portal compares a report with its parent's, so the parent is the
+		// base measured against, as the membrowse tool files it: the first
+		// parent of GitHub's merge on a pull request, the tip a push replaced.
 		out, err := command(cfg, cfg.baseDir, []string{"git", "rev-parse", "HEAD"})
-		var base membrowse.Hash
 		if err == nil {
-			base, err = membrowse.ParseHash(bytes.TrimSpace(out))
+			git.Parent, err = membrowse.ParseHash(bytes.TrimSpace(out))
 		}
 		if err != nil {
 			return fmt.Errorf("reading %s's commit: %w", cfg.baseRef, err)
 		}
-		s.baseIsParent = git.Parent == base
+		run.Git = gitRunOf(&git)
 	}
 	for i, t := range targets {
 		var basePath string
@@ -279,9 +277,9 @@ func (s *sizer) measure(cfg config, t target, basePath, headPath string) (Target
 		if t.LD != "" {
 			tr.Regions = regions(&s.base, &s.head)
 		}
-		if t.Membrowse && s.baseIsParent {
-			// Identical as the portal sees it: the analyses it would be sent
-			// encode alike.
+		if t.Membrowse {
+			// Identical as the portal sees it: the base is the parent the
+			// report names, and the analyses it would be sent encode alike.
 			s.baseBuf = membrowse.AppendAnalysis(s.baseBuf[:0], &s.base)
 			tr.Identical = bytes.Equal(s.baseBuf, s.headBuf)
 		}

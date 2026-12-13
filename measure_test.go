@@ -187,18 +187,16 @@ func TestSizerMeasure(t *testing.T) {
 	writeFiles(t, dir, map[string]string{"nrf52.ld": elftest.NRF52Script})
 	cfg := config{baseDir: dir, headDir: dir, baseRef: "main", headRef: "pr"}
 	fw := target{Name: "fw", LD: "nrf52.ld", Mem: true, Membrowse: true}
+	// The base is the parent a report names, so a build alike is identical.
 	for _, c := range []struct {
 		name       string
 		base, head string
-		parent     bool // The base commit is the head's parent.
 		identical  bool
 	}{
-		{"same as parent", blinky, blinky, true, true},
-		// The portal compares a report with its parent's alone.
-		{"same as another", blinky, blinky, false, false},
-		{"changed", blink, blinky, true, false},
+		{"same", blinky, blinky, true},
+		{"changed", blink, blinky, false},
 	} {
-		s := &sizer{kind: footprint.KindSymbol, baseIsParent: c.parent}
+		s := &sizer{kind: footprint.KindSymbol}
 		tr, err := s.measure(cfg, fw, c.base, c.head)
 		if err != nil {
 			t.Fatal(c.name, err)
@@ -246,7 +244,7 @@ func TestSizerMeasure(t *testing.T) {
 
 	// A target new on the head has nothing to compare, and is reported whole.
 	fw.headOnly = true
-	s := &sizer{kind: footprint.KindPackage, baseIsParent: true}
+	s := &sizer{kind: footprint.KindPackage}
 	tr, err = s.measure(cfg, fw, "", blinky)
 	if err != nil || tr.Base != 0 || tr.Head == 0 || tr.Changes != nil || tr.Regions != nil || tr.Identical || tr.MemoryAnalysis == nil {
 		t.Errorf("head only: %v; %d -> %d, %d changes, %d regions, identical %v",

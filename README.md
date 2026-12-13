@@ -357,9 +357,11 @@ report of its head build. memci keeps it in `memci.json`, and
   (`encoding/json/encode.go`, `runtime/gc_blocks.go`), by module path without
   the version for dependencies (`github.com/soypat/tinyboot/build/xelf/file.go`),
   and relative to TinyGo's root for its C libraries
-  (`lib/compiler-rt-builtins/arm/aeabi_memcpy.S`). When the base is the
-  head's parent and both builds have the same footprint, the report is marked
-  `identical` and carries no analysis.
+  (`lib/compiler-rt-builtins/arm/aeabi_memcpy.S`). The report names the base
+  memci compared against as the commit's parent, as the MemBrowse CLI does:
+  the first parent of GitHub's merge on a pull request, the tip a push
+  replaced. When both builds have the same footprint it is marked `identical`
+  and carries no analysis.
 - Each benchmark's median `B/op` and `allocs/op` as metrics of the first such
   target, 200 to a request.
 
@@ -401,8 +403,9 @@ the Pico, from [.github/memci.json](.github/memci.json), and
 Add the project's MemBrowse API key as the repository secret
 `MEMBROWSE_API_KEY` and pass it to memci/publish as [above](#use-it). Each run of
 the memci workflow is then uploaded once it finishes: a push records its commit,
-and a pull request is filed under its head commit with its base as the parent,
-which is how MemBrowse compares one.
+and a pull request is filed under its head commit, with that commit's message,
+author and time, and with the base memci measured against as the parent, which
+is how MemBrowse compares one.
 
 The pull request's comment then ends with a link to each target's comparison
 at MemBrowse:
@@ -428,7 +431,8 @@ key, so:
   with a field it does not know, or past its bounds. It builds each request
   from the file's checked fields, and files it under the commit, branch,
   repository and pull request GitHub's event names rather than the ones the
-  file claims.
+  file claims. The parent is the file's: the event does not name the base the
+  run measured against.
 
 memci/publish builds memci with the runner's Go, which GitHub-hosted runners
 have. Outside GitHub Actions, `MEMBROWSE_API_KEY=… memci -publish memci.json`
