@@ -39,6 +39,13 @@ import (
 
 const maxResponse = 1 << 20
 
+// Bounds of the budget alerts a report's comment names, so no reply can grow
+// the comment past what GitHub takes.
+const (
+	maxBudgets    = 8
+	maxBudgetText = 128 // Bytes of a budget's name, and of its regions.
+)
+
 // retryWaits are the pauses between tries of a request the portal could not
 // take yet, as the membrowse CLI makes them.
 var retryWaits = []time.Duration{10 * time.Second, 30 * time.Second, 60 * time.Second, 120 * time.Second}
@@ -325,14 +332,19 @@ func (u *uploader) report(target string) (string, error) {
 		fmt.Fprintf(u.log, "memci: report of %q uploaded\n", target)
 	}
 	if d.Alerts.Exceeded() {
-		for _, b := range d.Alerts.Budgets {
+		if text == "" {
+			text = literal(target)
+		}
+		for i, b := range d.Alerts.Budgets {
+			if i == maxBudgets {
+				text += " (" + strconv.Itoa(len(d.Alerts.Budgets)-i) + " more budgets exceeded)"
+				break
+			}
+			name, regions := truncate(b.Name, maxBudgetText), truncate(strings.Join(b.ExceededRegions, ", "), maxBudgetText)
 			// Quoted, so no line of the portal's text can pass for a workflow
 			// command, and rendered as text in the report.
-			fmt.Fprintf(u.log, "::warning::MemBrowse budget %q of %q exceeded in %q\n", b.Name, target, b.ExceededRegions)
-			if text == "" {
-				text = literal(target)
-			}
-			text += " (budget " + literal(b.Name) + " exceeded in " + literal(strings.Join(b.ExceededRegions, ", ")) + ")"
+			fmt.Fprintf(u.log, "::warning::MemBrowse budget %q of %q exceeded in %q\n", name, target, regions)
+			text += " (budget " + literal(name) + " exceeded in " + literal(regions) + ")"
 		}
 	}
 	return text, nil
@@ -400,11 +412,15 @@ func (u *uploader) try(path string) (int, []byte, error) {
 		return 0, nil, internal.ErrRequestTooLarge
 	}
 	status, err := c.Do(ctx, u.body)
-	if err != nil {
-		return 0, nil, err
+	if err == nil {
+		u.resp, err = c.AppendBody(u.resp[:0], maxResponse)
 	}
-	u.resp, err = c.AppendBody(u.resp[:0], maxResponse)
-	return status, u.resp, err
+	if err != nil {
+		// What the other end sent can reach the text, such as the names of a
+		// certificate. Quoted, no line of it passes for a workflow command.
+		return status, nil, errors.New(strconv.Quote(err.Error()))
+	}
+	return status, u.resp, nil
 }
 
 // portalLink returns raw, a link the portal sent, if it is a plain http or
