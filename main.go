@@ -1,5 +1,6 @@
 // Command memci compares the memory cost of a change against its base
-// revision and renders a Markdown report of what moved.
+// revision and renders a Markdown report of what moved. Without a base it
+// measures the head alone, for its MemBrowse reports.
 //
 // It measures two things, both of which are reproducible enough to gate on,
 // unlike wall-clock timings:
@@ -68,7 +69,7 @@ func main() {
 
 func run() error {
 	var cfg config
-	flag.StringVar(&cfg.baseDir, "base", "", "Directory holding the base revision's checkout. Required.")
+	flag.StringVar(&cfg.baseDir, "base", "", "Directory holding the base revision's checkout. Without it the head is measured alone and nothing is compared.")
 	flag.StringVar(&cfg.headDir, "head", ".", "Directory holding the revision under test.")
 	flag.StringVar(&cfg.baseRef, "base-ref", "base", "Label for the base revision in the report.")
 	flag.StringVar(&cfg.headRef, "head-ref", "head", "Label for the head revision in the report.")
@@ -104,10 +105,6 @@ func run() error {
 		return publish(cfg, log)
 	}
 
-	if cfg.baseDir == "" {
-		flag.Usage()
-		return errors.New("-base is required")
-	}
 	if cfg.benchPattern == "" && cfg.targets == "" && cfg.targetsJSON == "" {
 		return errors.New("nothing to measure: -bench, -targets and -targets-json are all empty")
 	}

@@ -267,7 +267,7 @@ func TestEndToEndHeadOnly(t *testing.T) {
 		t.Errorf("targets = %+v, want srv compared and grown, and fresh new", r.Targets)
 	}
 	got := html.UnescapeString(report)
-	if !strings.Contains(got, "New in <code>pr</code>'s build list, so not compared: <code>fresh</code>.") ||
+	if !strings.Contains(got, "New in <code>pr</code>'s build list, so not compared: <code>fresh</code> (") ||
 		!strings.Contains(got, "Binary size +") {
 		t.Errorf("report does not compare srv and name fresh:\n%s", got)
 	}
@@ -277,6 +277,50 @@ func TestEndToEndHeadOnly(t *testing.T) {
 	checkMembrowse(t, r, "fresh")
 	if r.Targets[1].Identical {
 		t.Error("a target new on the head was reported identical to its base")
+	}
+}
+
+// TestEndToEndNoBase measures a shallow clone, as CI checks out, without a
+// base: every target is built once and every benchmark run once, nothing is
+// compared, and the MemBrowse report names the commit's own parent.
+func TestEndToEndNoBase(t *testing.T) {
+	if testing.Short() {
+		t.Skip("end to end test builds and benchmarks a checkout")
+	}
+	src := t.TempDir()
+	if err := os.CopyFS(src, os.DirFS("testdata/httpsrv/head")); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, src, "init", "-q")
+	gitIn(t, src, "add", ".")
+	gitIn(t, src, "commit", "-qm", "one")
+	gitIn(t, src, "commit", "-q", "--allow-empty", "-m", "two")
+	cfg := fixtureConfig(t)
+	cfg.baseDir, cfg.headDir = "", filepath.Join(t.TempDir(), "head")
+	gitIn(t, ".", "clone", "-q", "--depth=1", "file://"+src, cfg.headDir)
+	cfg.targets = ""
+	cfg.targetsJSON = `[{"name": "srv", "build": "go build -o srv.elf .", "elf": "srv.elf", "membrowse": true}]`
+
+	r, report := measureRun(t, cfg)
+	if len(r.Targets) != 1 || !r.Targets[0].HeadOnly || r.Targets[0].Head == 0 || r.BaseRef != "" {
+		t.Errorf("targets = %+v, base %q; want srv measured alone", r.Targets, r.BaseRef)
+	}
+	checkMembrowse(t, r, "srv")
+	if parent := gitIn(t, src, "rev-parse", "HEAD~1"); r.Git == nil || r.Git.Parent != parent {
+		t.Errorf("git %+v, want the parent %s", r.Git, parent)
+	}
+	if r.Bench == nil || len(r.Bench.Results) == 0 {
+		t.Fatal("no benchmarks")
+	}
+	for _, b := range r.Bench.Results {
+		if b.BytesBase != nil || b.AllocsBase != nil || b.AllocsHead == nil {
+			t.Errorf("%s: %+v, want the head's alone", b.Name, b)
+		}
+	}
+	got := html.UnescapeString(report)
+	if !strings.Contains(got, "report of <code>pr</code>") || strings.Contains(got, "vs.") ||
+		!strings.Contains(got, "Measured without a base, so not compared: <code>srv</code> (") {
+		t.Errorf("report does not say srv was measured alone:\n%s", got)
 	}
 }
 

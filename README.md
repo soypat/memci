@@ -317,7 +317,7 @@ go run github.com/soypat/memci@latest -base /tmp/base -targets ./cmd/...
 
 | flag | default | |
 |---|---|---|
-| `-base` | | Checkout to compare against. Required. |
+| `-base` | | Checkout to compare against. Without it the head is measured alone: each target built and each benchmark run once, nothing compared, as for a commit's MemBrowse reports. |
 | `-head` | `.` | Checkout under test. |
 | `-targets` | | Package patterns to build with the host toolchain. Shorthand for one `go build` per main package. |
 | `-targets-json` | | The build list: a JSON array, or the path of a `.json` file holding one. Combines with `-targets`. |
