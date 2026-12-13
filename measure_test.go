@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,6 +13,24 @@ import (
 	"github.com/soypat/memci/internal/elftest"
 	"github.com/soypat/tinyboot/build/xld"
 )
+
+// gitIn runs git in dir, apart from this machine's configuration, and
+// returns its output. It skips the test without git.
+func gitIn(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found")
+	}
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
 
 // writeFiles writes each file under dir, at its slash-separated name.
 func writeFiles(t *testing.T, dir string, files map[string]string) {
@@ -249,5 +268,33 @@ func TestSizerMeasure(t *testing.T) {
 	if err != nil || tr.Base != 0 || tr.Head == 0 || tr.Changes != nil || tr.Regions != nil || tr.Identical || tr.MemoryAnalysis == nil {
 		t.Errorf("head only: %v; %d -> %d, %d changes, %d regions, identical %v",
 			err, tr.Base, tr.Head, len(tr.Changes), len(tr.Regions), tr.Identical)
+	}
+}
+
+// TestGitMetadataEvent checks what a GitHub event adds to a commit's
+// metadata: the pull request's author, and a force push on its first attempt
+// only, since a re-run replays the event but resets no branch.
+func TestGitMetadataEvent(t *testing.T) {
+	dir := t.TempDir()
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "commit", "-q", "--allow-empty", "-m", "c")
+	event := filepath.Join(t.TempDir(), "event.json")
+	writeFiles(t, filepath.Dir(event), map[string]string{"event.json": `{"forced": true,
+		"pull_request": {"number": 7, "title": "Fix", "user": {"login": "octocat"}}}`})
+	t.Setenv("GITHUB_EVENT_PATH", event)
+	for _, c := range []struct {
+		event, attempt string
+		forced         bool
+	}{
+		{"push", "1", true},
+		{"push", "2", false},
+		{"pull_request", "1", false},
+	} {
+		t.Setenv("GITHUB_EVENT_NAME", c.event)
+		t.Setenv("GITHUB_RUN_ATTEMPT", c.attempt)
+		g, err := gitMetadata(config{}, dir)
+		if err != nil || g.Forced != c.forced || g.PRNumber != 7 || g.PRAuthor != "octocat" {
+			t.Errorf("%s attempt %s: forced %v, pull request %d by %q, %v", c.event, c.attempt, g.Forced, g.PRNumber, g.PRAuthor, err)
+		}
 	}
 }

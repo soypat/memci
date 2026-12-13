@@ -549,14 +549,23 @@ func gitMetadata(cfg config, dir string) (membrowse.Git, error) {
 				PullRequest struct {
 					Number int    `json:"number"`
 					Title  string `json:"title"`
+					User   struct {
+						Login string `json:"login"`
+					} `json:"user"`
 				} `json:"pull_request"`
 				Repository struct {
 					DefaultBranch string `json:"default_branch"`
 				} `json:"repository"`
+				Forced bool `json:"forced"` // Push events only.
 			}
 			if jsonx.Decode(data, &ev, 0) == nil {
-				g.PRNumber, g.PRName = ev.PullRequest.Number, ev.PullRequest.Title
+				pr := &ev.PullRequest
+				g.PRNumber, g.PRName, g.PRAuthor = pr.Number, pr.Title, pr.User.Login
 				g.DefaultBranch = ev.Repository.DefaultBranch
+				// A re-run replays the push's event but resets no branch, as
+				// the membrowse tool reasons.
+				g.Forced = ev.Forced && os.Getenv("GITHUB_EVENT_NAME") == "push" &&
+					os.Getenv("GITHUB_RUN_ATTEMPT") == "1"
 			}
 		}
 	}

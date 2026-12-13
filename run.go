@@ -120,6 +120,8 @@ type GitRun struct {
 	AuthorEmail   string    `json:"author_email,omitempty"`
 	PRNumber      int       `json:"pr_number,omitempty"`
 	PRName        string    `json:"pr_name,omitempty"`
+	PRAuthor      string    `json:"pr_author_name,omitempty"`
+	Forced        bool      `json:"forced,omitempty"`
 	Tags          []string  `json:"tags,omitempty"`
 	Ancestry      []string  `json:"ancestry,omitempty"`
 }
@@ -142,7 +144,7 @@ func gitRunOf(g *membrowse.Git) *GitRun {
 		Commit: g.Commit.String(), Message: g.Message, Time: g.Time,
 		Branch: g.Branch, Repository: g.Repository, DefaultBranch: g.DefaultBranch,
 		AuthorName: g.AuthorName, AuthorEmail: g.AuthorEmail,
-		PRNumber: g.PRNumber, PRName: g.PRName, Tags: g.Tags,
+		PRNumber: g.PRNumber, PRName: g.PRName, PRAuthor: g.PRAuthor, Forced: g.Forced, Tags: g.Tags,
 	}
 	if !g.Parent.IsZero() {
 		r.Parent = g.Parent.String()
@@ -159,7 +161,7 @@ func (r *GitRun) git() (membrowse.Git, error) {
 		Message: r.Message, Time: r.Time,
 		Branch: r.Branch, Repository: r.Repository, DefaultBranch: r.DefaultBranch,
 		AuthorName: r.AuthorName, AuthorEmail: r.AuthorEmail,
-		PRNumber: r.PRNumber, PRName: r.PRName, Tags: r.Tags,
+		PRNumber: r.PRNumber, PRName: r.PRName, PRAuthor: r.PRAuthor, Forced: r.Forced, Tags: r.Tags,
 	}
 	var err error
 	if g.Commit, err = membrowse.ParseHash(r.Commit); err != nil {

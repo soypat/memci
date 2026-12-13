@@ -143,7 +143,7 @@ func fixtureRun() *Run {
 	merge := hash(mergeSHA)
 	g := membrowse.Git{Commit: merge, Parent: hash(baseSHA), Message: "m", Time: time.Unix(0, 0).UTC(),
 		Branch: "spoofed", Repository: "stranger/repo", DefaultBranch: "main", AuthorName: "a", AuthorEmail: "a@b",
-		PRNumber: 999, PRName: "title", Tags: []string{"v1"}}
+		PRNumber: 999, PRName: "title", PRAuthor: "octocat", Tags: []string{"v1"}}
 	g.Ancestry.Push(merge)
 	return &Run{
 		Version: runVersion, Tool: "v1", Marker: defaultMarker, BaseRef: "main", HeadRef: "feature", Top: 25,
@@ -378,11 +378,12 @@ func TestUploadIdentity(t *testing.T) {
 	}{
 		{"push", func(t *testing.T) { publishEnv(t, runEvent(t, "push", "owner/repo")) },
 			map[string]any{"commit_hash": headSHA, "branch_name": "feature", "repository": "owner/repo",
-				"base_commit_hash": baseSHA, "pr_number": nil, "pr_name": nil, "commit_message": headMessage,
+				"base_commit_hash": baseSHA, "pr_number": nil, "pr_name": nil, "pr_author_name": nil, "commit_message": headMessage,
 				"commit_timestamp": headTime, "author_name": "Head Author", "author_email": "head@example.com"}, false},
 		{"pull request", func(t *testing.T) { publishEnv(t, runEvent(t, "pull_request", "owner/repo", pr(7))) },
 			map[string]any{"commit_hash": headSHA, "branch_name": "feature", "repository": "owner/repo",
-				"base_commit_hash": baseSHA, "pr_number": "7", "pr_name": "title", "commit_message": headMessage}, false},
+				"base_commit_hash": baseSHA, "pr_number": "7", "pr_name": "title", "pr_author_name": "octocat",
+				"commit_message": headMessage}, false},
 		{"local", func(t *testing.T) {
 			publishEnv(t, "")
 			t.Setenv("GITHUB_ACTIONS", "")
