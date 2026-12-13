@@ -412,6 +412,9 @@ at MemBrowse:
 
 > **MemBrowse:** [`pico`](https://membrowse.com/…/compare?head=…&base=…)
 
+A target whose report exceeds a MemBrowse budget is followed by the budget's
+name and the regions it exceeds, and the publish job logs a warning.
+
 Nothing needs setting for it: the portal answers each upload with its link. A
 link is used only if it leads to the portal's own domain. MemBrowse's own
 actions take a `MEMBROWSE_API_URL` variable; that is the API server, which

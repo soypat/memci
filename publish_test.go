@@ -341,6 +341,11 @@ func TestPublish(t *testing.T) {
 	if !strings.HasPrefix(comment, defaultMarker+"\n") || !strings.Contains(comment, "**MemBrowse:** [<code>pico</code>]("+comparison+")") {
 		t.Errorf("the comment does not link the report:\n%s", comment)
 	}
+	// The exceeded budget is named beside the link, as text.
+	if !strings.Contains(html.UnescapeString(comment), "(budget <code>flash\uFFFD::error::forged</code> exceeded in <code>FLASH</code>)") ||
+		strings.Contains(comment, "\n::") {
+		t.Errorf("the comment does not name the exceeded budget as text:\n%s", comment)
+	}
 	if len(p.reqs) != 3 || p.reqs[0].URL.Path != "/upload" || p.reqs[1].URL.Path != "/upload" || p.reqs[2].URL.Path != "/metrics" {
 		t.Fatalf("%d requests; want /upload refused once, then /upload and /metrics", len(p.reqs))
 	}

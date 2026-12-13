@@ -297,7 +297,8 @@ type uploader struct {
 }
 
 // report posts body, target's report, and returns the Markdown linking its
-// comparison at the portal, or saying it is queued; "" for neither.
+// comparison at the portal, or saying it is queued, and naming the budgets it
+// exceeds; "" for none of them.
 func (u *uploader) report(target string) (string, error) {
 	status, resp, err := u.post(membrowse.PathUpload)
 	if err != nil {
@@ -308,28 +309,33 @@ func (u *uploader) report(target string) (string, error) {
 		return "", err
 	}
 	d := &r.Data
-	if d.Alerts != nil {
-		for _, b := range d.Alerts.Budgets {
-			// Quoted, so no line of the portal's text can pass for a workflow
-			// command.
-			fmt.Fprintf(u.log, "::warning::MemBrowse budget %q of %q exceeded in %q\n", b.Name, target, b.ExceededRegions)
-		}
-	}
+	var text string
 	link, linked := portalLink(d.ComparisonURL, u.api)
 	switch {
 	case d.Deferred():
 		fmt.Fprintf(u.log, "memci: report of %q queued: %q\n", target, d.Reason)
-		return literal(target) + " queued until its base commit has a report", nil
+		text = literal(target) + " queued until its base commit has a report"
 	case linked:
 		fmt.Fprintf(u.log, "memci: report of %q uploaded: %s\n", target, link)
-		return "[" + literal(target) + "](" + link + ")", nil
+		text = "[" + literal(target) + "](" + link + ")"
 	case d.ComparisonURL != "":
 		fmt.Fprintf(u.log, "::warning::MemBrowse sent %q a comparison link outside %s, which is left out: %q\n",
 			target, u.api.Hostname(), d.ComparisonURL)
 	default:
 		fmt.Fprintf(u.log, "memci: report of %q uploaded\n", target)
 	}
-	return "", nil
+	if d.Alerts.Exceeded() {
+		for _, b := range d.Alerts.Budgets {
+			// Quoted, so no line of the portal's text can pass for a workflow
+			// command, and rendered as text in the report.
+			fmt.Fprintf(u.log, "::warning::MemBrowse budget %q of %q exceeded in %q\n", b.Name, target, b.ExceededRegions)
+			if text == "" {
+				text = literal(target)
+			}
+			text += " (budget " + literal(b.Name) + " exceeded in " + literal(strings.Join(b.ExceededRegions, ", ")) + ")"
+		}
+	}
+	return text, nil
 }
 
 // metrics posts body, n metrics of target.
