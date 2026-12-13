@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -12,6 +14,24 @@ import (
 	"github.com/soypat/memci/internal/elftest"
 	"github.com/soypat/tinyboot/build/xld"
 )
+
+// gitIn runs git in dir, apart from this machine's configuration, and
+// returns its output. It skips the test without git.
+func gitIn(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found")
+	}
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
 
 // writeFiles writes each file under dir, at its slash-separated name.
 func writeFiles(t *testing.T, dir string, files map[string]string) {
@@ -187,18 +207,16 @@ func TestSizerMeasure(t *testing.T) {
 	writeFiles(t, dir, map[string]string{"nrf52.ld": elftest.NRF52Script})
 	cfg := config{baseDir: dir, headDir: dir, baseRef: "main", headRef: "pr"}
 	fw := target{Name: "fw", LD: "nrf52.ld", Mem: true, Membrowse: true}
+	// The base is the parent a report names, so a build alike is identical.
 	for _, c := range []struct {
 		name       string
 		base, head string
-		parent     bool // The base commit is the head's parent.
 		identical  bool
 	}{
-		{"same as parent", blinky, blinky, true, true},
-		// The portal compares a report with its parent's alone.
-		{"same as another", blinky, blinky, false, false},
-		{"changed", blink, blinky, true, false},
+		{"same", blinky, blinky, true},
+		{"changed", blink, blinky, false},
 	} {
-		s := &sizer{kind: footprint.KindSymbol, baseIsParent: c.parent}
+		s := &sizer{kind: footprint.KindSymbol}
 		tr, err := s.measure(cfg, fw, c.base, c.head)
 		if err != nil {
 			t.Fatal(c.name, err)
@@ -229,6 +247,16 @@ func TestSizerMeasure(t *testing.T) {
 		}
 	}
 
+	// -identical marks the report identical whatever the builds measure, and
+	// still compares them.
+	idCfg := cfg
+	idCfg.identical = true
+	forced, err := (&sizer{kind: footprint.KindSymbol}).measure(idCfg, fw, blink, blinky)
+	if err != nil || !forced.Identical || forced.MemoryAnalysis != nil || len(forced.Changes) == 0 {
+		t.Errorf("-identical: %v; identical %v with %d bytes of analysis, %d changes",
+			err, forced.Identical, len(forced.MemoryAnalysis), len(forced.Changes))
+	}
+
 	// A region the head's script renames is gone, and the new name new.
 	cfg.baseDir = t.TempDir()
 	writeFiles(t, cfg.baseDir, map[string]string{"nrf52.ld": strings.Replace(elftest.NRF52Script, "FLASH_TEXT", "FLASH", 1)})
@@ -246,10 +274,87 @@ func TestSizerMeasure(t *testing.T) {
 
 	// A target new on the head has nothing to compare, and is reported whole.
 	fw.headOnly = true
-	s := &sizer{kind: footprint.KindPackage, baseIsParent: true}
+	s := &sizer{kind: footprint.KindPackage}
 	tr, err = s.measure(cfg, fw, "", blinky)
 	if err != nil || tr.Base != 0 || tr.Head == 0 || tr.Changes != nil || tr.Regions != nil || tr.Identical || tr.MemoryAnalysis == nil {
 		t.Errorf("head only: %v; %d -> %d, %d changes, %d regions, identical %v",
 			err, tr.Base, tr.Head, len(tr.Changes), len(tr.Regions), tr.Identical)
+	}
+}
+
+// TestGitMetadataEvent checks what a GitHub event adds to a commit's
+// metadata: the pull request's author, and a force push on its first attempt
+// only, since a re-run replays the event but resets no branch.
+func TestGitMetadataEvent(t *testing.T) {
+	dir := t.TempDir()
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "commit", "-q", "--allow-empty", "-m", "c")
+	event := filepath.Join(t.TempDir(), "event.json")
+	writeFiles(t, filepath.Dir(event), map[string]string{"event.json": `{"forced": true,
+		"pull_request": {"number": 7, "title": "Fix", "user": {"login": "octocat"}}}`})
+	t.Setenv("GITHUB_EVENT_PATH", event)
+	for _, c := range []struct {
+		event, attempt string
+		forced         bool
+	}{
+		{"push", "1", true},
+		{"push", "2", false},
+		{"pull_request", "1", false},
+	} {
+		t.Setenv("GITHUB_EVENT_NAME", c.event)
+		t.Setenv("GITHUB_RUN_ATTEMPT", c.attempt)
+		g, err := gitMetadata(config{}, dir)
+		if err != nil || g.Forced != c.forced || g.PRNumber != 7 || g.PRAuthor != "octocat" {
+			t.Errorf("%s attempt %s: forced %v, pull request %d by %q, %v", c.event, c.attempt, g.Forced, g.PRNumber, g.PRAuthor, err)
+		}
+	}
+}
+
+// TestGitMetadataAncestry checks a shallow clone, as CI checks out, reports
+// the first-parent history of the commit its reports are filed under,
+// fetching it: on a pull request the head GitHub merged into its base, not
+// the merge.
+func TestGitMetadataAncestry(t *testing.T) {
+	src := t.TempDir()
+	gitIn(t, src, "init", "-q", "-b", "main")
+	commit := func(msg string) string {
+		gitIn(t, src, "commit", "-q", "--allow-empty", "-m", msg)
+		return gitIn(t, src, "rev-parse", "HEAD")
+	}
+	commit("c1")
+	fork := commit("c2")
+	tip := commit("c3")
+	gitIn(t, src, "switch", "-q", "-c", "feature", fork)
+	commit("f1")
+	head := commit("f2")
+	// GitHub's merge of the pull request: the base's tip, then the head.
+	merge := gitIn(t, src, "commit-tree", gitIn(t, src, "rev-parse", "HEAD^{tree}"), "-p", tip, "-p", head, "-m", "merge")
+	gitIn(t, src, "branch", "merge", merge)
+	line := func(rev string) []string { return strings.Fields(gitIn(t, src, "rev-list", "--first-parent", rev)) }
+	event := func(prHead string) string {
+		path := filepath.Join(t.TempDir(), "event.json")
+		writeFiles(t, filepath.Dir(path), map[string]string{"event.json": `{"pull_request": {"number": 7, "head": {"sha": "` + prHead + `"}}}`})
+		return path
+	}
+	for _, c := range []struct {
+		name, branch, event string
+		parent              string
+		want                []string
+	}{
+		{"pull request", "merge", event(head), tip, line(head)},
+		{"push", "main", "", fork, line(tip)},
+		{"merge of another head", "merge", event(fork), tip, line(merge)},
+	} {
+		dst := filepath.Join(t.TempDir(), "clone")
+		gitIn(t, ".", "clone", "-q", "--depth=1", "-b", c.branch, "file://"+src, dst)
+		t.Setenv("GITHUB_EVENT_PATH", c.event)
+		g, err := gitMetadata(config{}, dst)
+		var got []string
+		for _, h := range g.Ancestry.Hashes() {
+			got = append(got, h.String())
+		}
+		if err != nil || !slices.Equal(got, c.want) || g.Parent.String() != c.parent {
+			t.Errorf("%s: parent %s, ancestry %q, %v; want %s, %q", c.name, g.Parent, got, err, c.parent, c.want)
+		}
 	}
 }

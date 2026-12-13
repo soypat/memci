@@ -194,7 +194,7 @@ func TestJSONTargetsUnflaggedWorktree(t *testing.T) {
 	cfg := fixtureConfig(t)
 	cfg.targets = ""
 	cfg.benchPattern = ""
-	cfg.targetsJSON = `[{"name": "srv", "build": "go build -o srv.elf .", "elf": "srv.elf"}]`
+	cfg.targetsJSON = `[{"name": "srv", "build": "go build -o srv.elf .", "elf": "srv.elf", "membrowse": true}]`
 
 	tmp := t.TempDir()
 	cfg.headDir = filepath.Join(tmp, "head")
@@ -218,6 +218,15 @@ func TestJSONTargetsUnflaggedWorktree(t *testing.T) {
 	r, _ := measureRun(t, cfg)
 	if len(r.Targets) != 1 || growth(r, 0) != 0 {
 		t.Fatalf("targets = %+v; same commit in a clone and a worktree must build identical", r.Targets)
+	}
+	// The report names the base measured against as its parent, and so is
+	// identical to it.
+	out, err := command(cfg, cfg.baseDir, []string{"git", "rev-parse", "HEAD"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base := strings.TrimSpace(string(out)); r.Git.Parent != base || !r.Targets[0].Identical {
+		t.Errorf("parent %s, identical %v; want the base %s, identical", r.Git.Parent, r.Targets[0].Identical, base)
 	}
 }
 
@@ -258,7 +267,7 @@ func TestEndToEndHeadOnly(t *testing.T) {
 		t.Errorf("targets = %+v, want srv compared and grown, and fresh new", r.Targets)
 	}
 	got := html.UnescapeString(report)
-	if !strings.Contains(got, "New in <code>pr</code>'s build list, so not compared: <code>fresh</code>.") ||
+	if !strings.Contains(got, "New in <code>pr</code>'s build list, so not compared: <code>fresh</code> (") ||
 		!strings.Contains(got, "Binary size +") {
 		t.Errorf("report does not compare srv and name fresh:\n%s", got)
 	}
@@ -268,6 +277,78 @@ func TestEndToEndHeadOnly(t *testing.T) {
 	checkMembrowse(t, r, "fresh")
 	if r.Targets[1].Identical {
 		t.Error("a target new on the head was reported identical to its base")
+	}
+}
+
+// TestEndToEndNoBase measures a shallow clone, as CI checks out, without a
+// base: the targets with MemBrowse reports are built once, others not at all,
+// every benchmark runs once, nothing is compared, and the MemBrowse report
+// names the commit's own parent.
+func TestEndToEndNoBase(t *testing.T) {
+	if testing.Short() {
+		t.Skip("end to end test builds and benchmarks a checkout")
+	}
+	src := t.TempDir()
+	if err := os.CopyFS(src, os.DirFS("testdata/httpsrv/head")); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, src, "init", "-q")
+	gitIn(t, src, "add", ".")
+	gitIn(t, src, "commit", "-qm", "one")
+	gitIn(t, src, "commit", "-q", "--allow-empty", "-m", "two")
+	cfg := fixtureConfig(t)
+	cfg.baseDir, cfg.headDir = "", filepath.Join(t.TempDir(), "head")
+	gitIn(t, ".", "clone", "-q", "--depth=1", "file://"+src, cfg.headDir)
+	cfg.targets = ""
+	// A build that fails: without a report to make, it must not run.
+	cfg.targetsJSON = `[{"name": "srv", "build": "go build -o srv.elf .", "elf": "srv.elf", "membrowse": true},
+		{"name": "other", "build": "false", "elf": "other.elf"}]`
+
+	r, report := measureRun(t, cfg)
+	if len(r.Targets) != 1 || !r.Targets[0].HeadOnly || r.Targets[0].Head == 0 || r.BaseRef != "" {
+		t.Errorf("targets = %+v, base %q; want srv measured alone", r.Targets, r.BaseRef)
+	}
+	checkMembrowse(t, r, "srv")
+	if parent := gitIn(t, src, "rev-parse", "HEAD~1"); r.Git == nil || r.Git.Parent != parent {
+		t.Errorf("git %+v, want the parent %s", r.Git, parent)
+	}
+	if r.Bench == nil || len(r.Bench.Results) == 0 {
+		t.Fatal("no benchmarks")
+	}
+	for _, b := range r.Bench.Results {
+		if b.BytesBase != nil || b.AllocsBase != nil || b.AllocsHead == nil {
+			t.Errorf("%s: %+v, want the head's alone", b.Name, b)
+		}
+	}
+	got := html.UnescapeString(report)
+	if !strings.Contains(got, "report of <code>pr</code>") || strings.Contains(got, "vs.") ||
+		!strings.Contains(got, "Measured without a base, so not compared: <code>srv</code> (") {
+		t.Errorf("report does not say srv was measured alone:\n%s", got)
+	}
+
+	// With no target to report, there is nothing to build.
+	cfg.targetsJSON = `[{"name": "other", "build": "false", "elf": "other.elf"}]`
+	if _, err := measure(cfg); err == nil || !strings.Contains(err.Error(), `"membrowse": true`) {
+		t.Errorf("error %v, want one saying no target has a MemBrowse report", err)
+	}
+}
+
+// TestIdenticalNotBuilt checks -identical without a base builds no target
+// that is there for its MemBrowse report alone: the report reuses its
+// parent's, and nothing compares it.
+func TestIdenticalNotBuilt(t *testing.T) {
+	dir := t.TempDir()
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "commit", "-q", "--allow-empty", "-m", "docs")
+	cfg := config{headDir: dir, headRef: "pr", kind: "package", marker: defaultMarker, identical: true,
+		// A build that fails: -identical must not run it.
+		targetsJSON: `[{"name": "fw", "build": "false", "elf": "fw.elf", "membrowse": true}]`}
+	r, report := measureRun(t, cfg)
+	if len(r.Targets) != 1 || !r.Targets[0].Identical || r.Targets[0].MemoryAnalysis != nil || r.Git == nil {
+		t.Errorf("targets %+v, git %+v; want fw reported identical, unbuilt", r.Targets, r.Git)
+	}
+	if got := html.UnescapeString(report); !strings.Contains(got, "<code>fw</code> (not built: identical to its parent)") {
+		t.Errorf("report does not say fw was not built:\n%s", got)
 	}
 }
 

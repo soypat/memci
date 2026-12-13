@@ -41,7 +41,11 @@ func sizeSection(r *Run, links map[string]string) section {
 			uploads = append(uploads, link)
 		}
 		if t.HeadOnly {
-			fresh = append(fresh, literal(t.Name))
+			size := humanBytes(float64(t.Head))
+			if t.Identical { // Not built, by -identical.
+				size = "not built: identical to its parent"
+			}
+			fresh = append(fresh, literal(t.Name)+" ("+size+")")
 			continue
 		}
 		compared = append(compared, t)
@@ -95,8 +99,11 @@ func sizeSection(r *Run, links map[string]string) section {
 	if len(fresh) > 0 {
 		// A target the base's build list lacks has no base build: its size is
 		// not a change this PR makes to anything, so it is named, not counted.
-		sec.notes = append(sec.notes, fmt.Sprintf("New in %s's build list, so not compared: %s.",
-			literal(r.HeadRef), strings.Join(fresh, ", ")))
+		why := "New in " + literal(r.HeadRef) + "'s build list"
+		if r.BaseRef == "" {
+			why = "Measured without a base"
+		}
+		sec.notes = append(sec.notes, fmt.Sprintf("%s, so not compared: %s.", why, strings.Join(fresh, ", ")))
 	}
 	if t, ok := totalsTable(totalRows); ok {
 		sec.tables = append(sec.tables, t)
@@ -349,6 +356,12 @@ type section struct {
 // first question it has to answer. A title someone chose with -title makes no
 // such promise, so the revisions keep their own line underneath it.
 func reportTitle(title, headRef, baseRef string) (string, string) {
+	if baseRef == "" { // Measured without a base.
+		if title != "" {
+			return literal(title), literal(headRef) + " measured alone."
+		}
+		return "[memci](https://github.com/soypat/memci) size/alloc report of " + literal(headRef), ""
+	}
 	if title != "" {
 		return literal(title), fmt.Sprintf("%s compared against %s.", literal(headRef), literal(baseRef))
 	}

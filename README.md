@@ -268,6 +268,17 @@ jobs:
             ]
 ```
 
+| field | |
+|---|---|
+| `build` | Shell command, run from the root of each checkout. |
+| `elf` | Where `build` leaves the binary, relative to the checkout unless absolute. |
+| `name` | Label in the report. Defaults to the ELF's base name. |
+| `mem` | Measure the loadable image plus `.bss` instead of the file. |
+| `membrowse` | Make a [MemBrowse](#membrowse) report of the head build. |
+| `ld`, `defsym` | Linker script and `--defsym` values; see [memory regions](#memory-regions). |
+| `toolchain_command` | Shell command printing the toolchain's name for the MemBrowse report, one line, such as `echo zig-$(zig version)`. Run like `build`. Without it the name is read from the binary. |
+| `upload_artifacts` | Files to keep; see [artifacts](#artifacts). |
+
 Once that list grows past a couple of entries it reads better in a file, which
 also lets a PR change what is measured in the same commit that needs it:
 
@@ -317,7 +328,7 @@ go run github.com/soypat/memci@latest -base /tmp/base -targets ./cmd/...
 
 | flag | default | |
 |---|---|---|
-| `-base` | | Checkout to compare against. Required. |
+| `-base` | | Checkout to compare against. Without it the head is measured alone, for a commit's MemBrowse reports: only targets with `"membrowse": true` are built, each benchmark runs once, and nothing is compared. |
 | `-head` | `.` | Checkout under test. |
 | `-targets` | | Package patterns to build with the host toolchain. Shorthand for one `go build` per main package. |
 | `-targets-json` | | The build list: a JSON array, or the path of a `.json` file holding one. Combines with `-targets`. |
@@ -334,6 +345,7 @@ go run github.com/soypat/memci@latest -base /tmp/base -targets ./cmd/...
 | `-o` | | Write the report here instead of stdout. |
 | `-data` | | Also write what was measured here, as JSON, for `-publish`. The action sets it. |
 | `-artifacts-dir` | | Copy the files each target's `upload_artifacts` names here, a directory per target. The action sets it. |
+| `-identical` | `false` | Mark every MemBrowse report identical to its parent's, for a commit no build depends on, such as a docs-only one: no analysis is sent, and MemBrowse reuses the parent's. Without `-base` nothing is built. |
 | `-publish` | | Render the report of the run `-data` wrote to this file, and do nothing else. With `MEMBROWSE_API_KEY` set, first [upload](#uploading) the run and link the reports. |
 | `-membrowse-url` | `https://api.membrowse.com` | MemBrowse origin for `-publish`. |
 
@@ -351,15 +363,23 @@ report of its head build. memci keeps it in `memci.json`, and
   placed in them, every function, data object and linker-defined symbol (such
   as `__isr_vector`), and the program headers. A symbol's address is its ELF
   value, odd for an ARM Thumb function, as the MemBrowse CLI reports it.
+  It names the toolchain: what the target's `toolchain_command` prints, or else
+  the one the binary records, TinyGo's version from `.comment`
+  (`tinygo-0.45.0`) or Go's from `.go.buildinfo` (`go-1.26.0`).
   Functions carry the source file and line the DWARF line table gives them,
   named the same on every machine: relative to the checkout
   (`internal/jsonx/jsonx.go`), by import path for Go's and TinyGo's sources
   (`encoding/json/encode.go`, `runtime/gc_blocks.go`), by module path without
   the version for dependencies (`github.com/soypat/tinyboot/build/xelf/file.go`),
   and relative to TinyGo's root for its C libraries
-  (`lib/compiler-rt-builtins/arm/aeabi_memcpy.S`). When the base is the
-  head's parent and both builds have the same footprint, the report is marked
-  `identical` and carries no analysis.
+  (`lib/compiler-rt-builtins/arm/aeabi_memcpy.S`). The report names the base
+  memci compared against as the commit's parent, as the MemBrowse CLI does:
+  the first parent of GitHub's merge on a pull request, the tip a push
+  replaced. When both builds have the same footprint it is marked `identical`
+  and carries no analysis. It also carries up to 200 commits of first-parent
+  history from the commit it is filed under, the pull request's head on a
+  pull request, which MemBrowse uses to compare past commits without a report.
+  memci fetches that history into a shallow checkout.
 - Each benchmark's median `B/op` and `allocs/op` as metrics of the first such
   target, 200 to a request.
 
@@ -401,13 +421,17 @@ the Pico, from [.github/memci.json](.github/memci.json), and
 Add the project's MemBrowse API key as the repository secret
 `MEMBROWSE_API_KEY` and pass it to memci/publish as [above](#use-it). Each run of
 the memci workflow is then uploaded once it finishes: a push records its commit,
-and a pull request is filed under its head commit with its base as the parent,
-which is how MemBrowse compares one.
+and a pull request is filed under its head commit, with that commit's message,
+author and time, and with the base memci measured against as the parent, which
+is how MemBrowse compares one.
 
 The pull request's comment then ends with a link to each target's comparison
 at MemBrowse:
 
 > **MemBrowse:** [`pico`](https://membrowse.com/…/compare?head=…&base=…)
+
+A target whose report exceeds a MemBrowse budget is followed by the budget's
+name and the regions it exceeds, and the publish job logs a warning.
 
 Nothing needs setting for it: the portal answers each upload with its link. A
 link is used only if it leads to the portal's own domain. MemBrowse's own
@@ -428,7 +452,8 @@ key, so:
   with a field it does not know, or past its bounds. It builds each request
   from the file's checked fields, and files it under the commit, branch,
   repository and pull request GitHub's event names rather than the ones the
-  file claims.
+  file claims. The parent is the file's: the event does not name the base the
+  run measured against.
 
 memci/publish builds memci with the runner's Go, which GitHub-hosted runners
 have. Outside GitHub Actions, `MEMBROWSE_API_KEY=… memci -publish memci.json`

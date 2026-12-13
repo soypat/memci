@@ -104,11 +104,14 @@ func (s *Symbol) Value() uint64 {
 // analysis into it, so analyzing a binary into an Analysis that already held a
 // similar one allocates nothing.
 type Analysis struct {
-	Format    xobj.Format
-	Machine   xelf.Machine // ELF only.
-	FileType  xelf.Type    // ELF only.
-	Entry     uint64       // ELF only.
-	Toolchain Str          // Empty unless set by [Analysis.SetToolchain].
+	Format   xobj.Format
+	Machine  xelf.Machine // ELF only.
+	FileType xelf.Type    // ELF only.
+	Entry    uint64       // ELF only.
+	// Toolchain names what built an ELF binary, "tinygo-0.45.0" or
+	// "go-1.26.0", when [Builder.Analyze] finds it recorded, or as
+	// [Analysis.SetToolchain] sets it.
+	Toolchain Str
 	// FileSize is the binary's size in bytes, and HeaderBytes those it spends
 	// on structure rather than section contents: for ELF its file header and
 	// header tables, for WebAssembly its preamble and section framing.

@@ -5,9 +5,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/soypat/memci/footprint"
 )
 
 // TestTinyGoMainHost runs the firmware memci's CI sizes on the host, where its
@@ -82,11 +85,28 @@ func TestEndToEndTinyGo(t *testing.T) {
 		t.Errorf("regions %q", sized)
 	}
 	checkArtifacts(t, filepath.Join(cfg.artifactsDir, "pico"), "base-tinygo-main.elf", "head-tinygo-main.elf")
+	// Its base is the parent its report names, so the report is identical and
+	// carries no analysis. The head build, still at elf, analyzed as a target
+	// new on the head has one.
+	if !pico.Identical || pico.MemoryAnalysis != nil {
+		t.Errorf("identical %v with %d bytes of analysis; want identical to its base", pico.Identical, len(pico.MemoryAnalysis))
+	}
+	targets, err := parseTargets(string(list))
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets[0].headOnly = true
+	s := &sizer{kind: footprint.KindFile}
+	s.builder.GoRoots, s.builder.ModCache = toolchainRoots(cfg)
+	if *pico, err = s.measure(cfg, targets[0], "", elf); err != nil {
+		t.Fatal(err)
+	}
 
 	var up struct {
 		Analysis struct {
-			Machine string `json:"machine"`
-			Layout  map[string]struct {
+			Machine   string `json:"machine"`
+			Toolchain string `json:"toolchain"`
+			Layout    map[string]struct {
 				Address  uint64 `json:"address"`
 				Limit    uint64 `json:"limit_size"`
 				Used     uint64 `json:"used_size"`
@@ -109,6 +129,12 @@ func TestEndToEndTinyGo(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &up.Analysis
+	// The TinyGo that built it: "tinygo version 0.45.0[-dev-…] linux/amd64 (...)".
+	v, err := exec.Command("tinygo", "version").Output()
+	release := regexp.MustCompile(`^tinygo version (\d+\.\d+(?:\.\d+)?)`).FindSubmatch(v)
+	if err != nil || release == nil || a.Toolchain != "tinygo-"+string(release[1]) {
+		t.Errorf("toolchain %q, want tinygo version's %q (%v)", a.Toolchain, v, err)
+	}
 	var regions []string
 	for name := range a.Layout {
 		regions = append(regions, name)

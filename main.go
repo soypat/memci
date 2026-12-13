@@ -1,5 +1,6 @@
 // Command memci compares the memory cost of a change against its base
-// revision and renders a Markdown report of what moved.
+// revision and renders a Markdown report of what moved. Without a base it
+// measures the head alone, for its MemBrowse reports.
 //
 // It measures two things, both of which are reproducible enough to gate on,
 // unlike wall-clock timings:
@@ -56,6 +57,7 @@ type config struct {
 	artifactsDir     string
 	publish          string
 	membrowseURL     string
+	identical        bool
 	verbose          bool
 }
 
@@ -68,7 +70,7 @@ func main() {
 
 func run() error {
 	var cfg config
-	flag.StringVar(&cfg.baseDir, "base", "", "Directory holding the base revision's checkout. Required.")
+	flag.StringVar(&cfg.baseDir, "base", "", "Directory holding the base revision's checkout. Without it the head is measured alone for its MemBrowse reports: nothing is compared, and only targets with \"membrowse\": true are built.")
 	flag.StringVar(&cfg.headDir, "head", ".", "Directory holding the revision under test.")
 	flag.StringVar(&cfg.baseRef, "base-ref", "base", "Label for the base revision in the report.")
 	flag.StringVar(&cfg.headRef, "head-ref", "head", "Label for the head revision in the report.")
@@ -77,7 +79,7 @@ func run() error {
 	flag.StringVar(&cfg.benchtime, "benchtime", "1000x", "Benchmark -benchtime. A fixed iteration count keeps B/op comparable between revisions.")
 	flag.StringVar(&cfg.testTimeout, "timeout", "20m", "Benchmark -timeout.")
 	flag.StringVar(&cfg.targets, "targets", "", "Comma separated package patterns to build with the host toolchain and size-profile.")
-	flag.StringVar(&cfg.targetsJSON, "targets-json", "", "JSON array of builds to size-profile, or the path of a .json file holding one. Each entry has build, elf and optionally name, mem, membrowse, ld, defsym and upload_artifacts.")
+	flag.StringVar(&cfg.targetsJSON, "targets-json", "", "JSON array of builds to size-profile, or the path of a .json file holding one. Each entry has build, elf and optionally name, mem, membrowse, ld, defsym, toolchain_command and upload_artifacts.")
 	flag.StringVar(&cfg.kind, "kind", "package", "Granularity of the size tables: segment, section, symbol, package, file or line.")
 	flag.String("bindiff", "", "Deprecated and ignored: memci sizes binaries itself.")
 	flag.Float64Var(&cfg.tolBytes, "tol-bytes", 8, "Ignore B/op changes smaller than this many bytes. Allocation counts and binary sizes are always exact.")
@@ -91,6 +93,7 @@ func run() error {
 	flag.StringVar(&cfg.artifactsDir, "artifacts-dir", "", "Copy the files each target's upload_artifacts names here, in a directory per target.")
 	flag.StringVar(&cfg.publish, "publish", "", "Render the report of the run -data wrote to this file, and do nothing else. With MEMBROWSE_API_KEY set, first upload the run's MemBrowse reports and benchmark metrics, and link the reports. In GitHub Actions only a workflow_run job may upload, as memci/publish does.")
 	flag.StringVar(&cfg.membrowseURL, "membrowse-url", membrowse.DefaultBaseURL, "MemBrowse portal origin for -publish.")
+	flag.BoolVar(&cfg.identical, "identical", false, "Mark every MemBrowse report identical to its parent's, for a commit no build depends on, such as one changing docs alone: the reports carry no analysis. Without -base nothing is built.")
 	flag.BoolVar(&cfg.verbose, "v", false, "Log each command as it runs.")
 	flag.Parse()
 
@@ -104,10 +107,6 @@ func run() error {
 		return publish(cfg, log)
 	}
 
-	if cfg.baseDir == "" {
-		flag.Usage()
-		return errors.New("-base is required")
-	}
 	if cfg.benchPattern == "" && cfg.targets == "" && cfg.targetsJSON == "" {
 		return errors.New("nothing to measure: -bench, -targets and -targets-json are all empty")
 	}

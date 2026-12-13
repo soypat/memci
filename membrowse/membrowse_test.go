@@ -43,6 +43,8 @@ func testMeta() Metadata {
 			AuthorEmail:   "gopher@example.com",
 			PRNumber:      123,
 			PRName:        "Fix UART",
+			PRAuthor:      "gopher",
+			Forced:        true,
 			Tags:          []string{"v1.2.0"},
 		},
 	}
@@ -133,13 +135,28 @@ func TestReportJSON(t *testing.T) {
 		t.Fatalf("%v:\n%s", err, body)
 	}
 	top := keys(t, "body", doc, "metadata", "memory_analysis")
-	meta := keys(t, "metadata", top["metadata"], "target_name", "analysis_version", "identical", "build_failed", "git")
+	meta := keys(t, "metadata", top["metadata"], "target_name", "analysis_version", "identical", "build_failed", "repository", "git")
+	if repo := keys(t, "repository", meta["repository"], "name", "default_branch"); repo["name"] != "owner/repo" || repo["default_branch"] != "main" {
+		t.Errorf("repository: %v", repo)
+	}
 	git := keys(t, "git", meta["git"], "commit_hash", "commit_message", "commit_timestamp", "base_commit_hash",
-		"branch_name", "repository", "default_branch", "author_name", "author_email", "pr_number", "pr_name", "tags", "ancestry")
-	if git["pr_number"] != "123" || git["commit_timestamp"] != "2026-12-01T12:00:00Z" ||
-		git["commit_message"] != r.Meta.Git.Message || len(git["ancestry"].([]any)) != 2 {
+		"branch_name", "repository", "default_branch", "author_name", "author_email", "pr_number", "pr_name",
+		"pr_author_name", "forced", "tags", "ancestry")
+	if git["pr_number"] != "123" || git["commit_timestamp"] != "2026-12-01T12:00:00Z" || git["pr_author_name"] != "gopher" ||
+		git["forced"] != true || git["commit_message"] != r.Meta.Git.Message || len(git["ancestry"].([]any)) != 2 {
 		t.Errorf("git: %v", git)
 	}
+	// A push, as most are, names no pull request and is not forced. A
+	// repository not known is not named.
+	m := testMeta()
+	m.Git.PRNumber, m.Git.Forced, m.Git.Repository = 0, false, ""
+	var push any
+	if err := json.Unmarshal(m.AppendJSON(nil), &push); err != nil {
+		t.Fatal(err)
+	}
+	keys(t, "push metadata", push, "target_name", "analysis_version", "identical", "build_failed", "git")
+	keys(t, "push git", push.(map[string]any)["git"], "commit_hash", "commit_message", "commit_timestamp", "base_commit_hash",
+		"branch_name", "default_branch", "author_name", "author_email", "tags", "ancestry")
 	ma := keys(t, "memory_analysis", top["memory_analysis"], "architecture", "toolchain", "entry_point",
 		"file_type", "machine", "memory_layout", "symbols", "program_headers")
 	layout := keys(t, "memory_layout", ma["memory_layout"], "FLASH_TEXT", "RAM")

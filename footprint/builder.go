@@ -54,7 +54,7 @@ type Builder struct {
 	aux      []byte
 	secmap   []int32   // Binary section index -> Analysis.Sections index, or -1.
 	files    []fileRef // Current unit's file index - FileBase -> arena name.
-	scratch  []byte    // A WebAssembly section's contents, read to classify the module.
+	scratch  []byte    // A section's contents, read to classify the module or name its toolchain.
 	linesErr error
 }
 
@@ -98,6 +98,7 @@ func (b *Builder) Analyze(dst *Analysis, bin io.ReaderAt, size int64, layout *xl
 			}
 			dst.Progs = append(dst.Progs, p.ProgHeader())
 		}
+		b.readToolchain(dst)
 	}
 	if isELF && layout != nil {
 		for i := range layout.NumRegions() {

@@ -23,6 +23,11 @@ import (
 	"github.com/soypat/tinyboot/build/xld"
 )
 
+// version names this build of memci when Go cannot: the action sets it to the
+// ref it is used at with -ldflags -X, as its downloaded source has no version
+// control to stamp the build from, which leaves Go's "(devel)".
+var version string
+
 // measure builds, analyzes and benchmarks both revisions, and returns what
 // they measured.
 func measure(cfg config) (*Run, error) {
@@ -32,6 +37,9 @@ func measure(cfg config) (*Run, error) {
 		BaseRef: cfg.baseRef, HeadRef: cfg.headRef,
 		Top: cfg.top,
 	}
+	if cfg.baseDir == "" {
+		run.BaseRef = "" // Nothing is compared.
+	}
 	if !validMarker(cfg.marker) {
 		return nil, fmt.Errorf("-marker %q: want an HTML comment of at most %d bytes of letters, digits, spaces and -_.:/=", cfg.marker, maxMarker)
 	}
@@ -39,7 +47,8 @@ func measure(cfg config) (*Run, error) {
 	if err != nil {
 		return nil, fmt.Errorf("-kind: %w", err)
 	}
-	if info, ok := debug.ReadBuildInfo(); ok {
+	run.Tool = version
+	if info, ok := debug.ReadBuildInfo(); ok && run.Tool == "" {
 		run.Tool = info.Main.Version
 	}
 	if cfg.targets != "" || cfg.targetsJSON != "" {
@@ -87,7 +96,7 @@ func targetsFor(cfg config, outDir string) ([]target, error) {
 		if err != nil {
 			return nil, err
 		}
-		if file != "" {
+		if file != "" && cfg.baseDir != "" {
 			if names, ok := baseTargetNames(cfg, file); ok {
 				for i := range explicit {
 					explicit[i].headOnly = !names[explicit[i].Name]
@@ -95,6 +104,17 @@ func targetsFor(cfg config, outDir string) ([]target, error) {
 			}
 		}
 		out = append(out, explicit...)
+	}
+	if cfg.baseDir == "" {
+		// Nothing is compared, so a target is built for its MemBrowse report
+		// alone.
+		out = slices.DeleteFunc(out, func(t target) bool { return !t.Membrowse })
+		if len(out) == 0 {
+			return nil, errors.New(`without -base only targets with "membrowse": true are built, and none has it`)
+		}
+		for i := range out {
+			out[i].headOnly = true
+		}
 	}
 	return out, uniqueNames(out)
 }
@@ -160,7 +180,7 @@ func baseTargetNames(cfg config, file string) (names map[string]bool, ok bool) {
 	return names, true
 }
 
-// measureBench benchmarks both revisions.
+// measureBench benchmarks both revisions, or the head alone without a base.
 func measureBench(cfg config) (*Benchmarks, error) {
 	args := []string{"test",
 		"-run=^$", "-bench=.", "-benchmem",
@@ -169,17 +189,19 @@ func measureBench(cfg config) (*Benchmarks, error) {
 		"-timeout=" + cfg.testTimeout,
 		cfg.benchPattern,
 	}
-	baseOut, err := goCmd(cfg, cfg.baseDir, args...)
-	if err != nil {
-		return nil, fmt.Errorf("benchmarking %s: %w", cfg.baseRef, err)
+	var base map[key]*Metrics
+	if cfg.baseDir != "" {
+		out, err := goCmd(cfg, cfg.baseDir, args...)
+		if err != nil {
+			return nil, fmt.Errorf("benchmarking %s: %w", cfg.baseRef, err)
+		}
+		if base, err = parseBench(bytes.NewReader(out)); err != nil {
+			return nil, err
+		}
 	}
 	headOut, err := goCmd(cfg, cfg.headDir, args...)
 	if err != nil {
 		return nil, fmt.Errorf("benchmarking %s: %w", cfg.headRef, err)
-	}
-	base, err := parseBench(bytes.NewReader(baseOut))
-	if err != nil {
-		return nil, err
 	}
 	head, err := parseBench(bytes.NewReader(headOut))
 	if err != nil {
@@ -202,10 +224,7 @@ type sizer struct {
 	base, head         footprint.Analysis
 	baseProf, headProf footprint.Profile
 	diff               []footprint.Change
-	// baseIsParent is set when the base commit is the head's parent, which
-	// is when a MemBrowse report can be marked identical to it.
-	baseIsParent     bool
-	baseBuf, headBuf []byte // Encoded memory_analysis of each build.
+	baseBuf, headBuf   []byte // Encoded memory_analysis of each build.
 }
 
 // measureSize builds each target on both revisions and adds what each
@@ -218,18 +237,29 @@ func measureSize(cfg config, run *Run, kind footprint.Kind, targets []target, di
 		if err != nil {
 			return fmt.Errorf("reading %s's commit: %w", cfg.headRef, err)
 		}
+		// The portal compares a report with its parent's, so the parent is the
+		// base measured against, as the membrowse tool files it: the first
+		// parent of GitHub's merge on a pull request, the tip a push replaced.
+		// Without a base it is the commit's own.
+		if cfg.baseDir != "" {
+			out, err := command(cfg, cfg.baseDir, []string{"git", "rev-parse", "HEAD"})
+			if err == nil {
+				git.Parent, err = membrowse.ParseHash(bytes.TrimSpace(out))
+			}
+			if err != nil {
+				return fmt.Errorf("reading %s's commit: %w", cfg.baseRef, err)
+			}
+		}
 		run.Git = gitRunOf(&git)
-		out, err := command(cfg, cfg.baseDir, []string{"git", "rev-parse", "HEAD"})
-		var base membrowse.Hash
-		if err == nil {
-			base, err = membrowse.ParseHash(bytes.TrimSpace(out))
-		}
-		if err != nil {
-			return fmt.Errorf("reading %s's commit: %w", cfg.baseRef, err)
-		}
-		s.baseIsParent = git.Parent == base
 	}
 	for i, t := range targets {
+		if cfg.identical && t.Membrowse && t.headOnly {
+			// Its report reuses its parent's and nothing compares it: there
+			// is nothing to build it for.
+			run.Targets = append(run.Targets, TargetRun{Name: t.Name, Build: t.Build, Mem: t.Mem,
+				HeadOnly: true, Membrowse: true, Identical: true})
+			continue
+		}
 		var basePath string
 		if !t.headOnly {
 			if err := build(cfg, t, cfg.baseDir); err != nil {
@@ -279,13 +309,14 @@ func (s *sizer) measure(cfg config, t target, basePath, headPath string) (Target
 		if t.LD != "" {
 			tr.Regions = regions(&s.base, &s.head)
 		}
-		if t.Membrowse && s.baseIsParent {
-			// Identical as the portal sees it: the analyses it would be sent
-			// encode alike.
+		if t.Membrowse {
+			// Identical as the portal sees it: the base is the parent the
+			// report names, and the analyses it would be sent encode alike.
 			s.baseBuf = membrowse.AppendAnalysis(s.baseBuf[:0], &s.base)
 			tr.Identical = bytes.Equal(s.baseBuf, s.headBuf)
 		}
 	}
+	tr.Identical = tr.Identical || t.Membrowse && cfg.identical
 	if t.Membrowse && !tr.Identical {
 		tr.MemoryAnalysis = bytes.Clone(s.headBuf)
 	}
@@ -313,6 +344,13 @@ func (s *sizer) analyze(cfg config, t target, base bool, path string, dst *footp
 	}
 	if err := analyzeBinary(cfg, &s.builder, layout, dir, path, dst); err != nil {
 		return fmt.Errorf("analyzing %s at %s: %w", t.Name, ref, err)
+	}
+	if t.ToolchainCommand != "" {
+		name, err := toolchain(cfg, t, dir)
+		if err != nil {
+			return fmt.Errorf("toolchain of %s at %s: %w", t.Name, ref, err)
+		}
+		dst.SetToolchain(name) // Names it in place of what the binary records.
 	}
 	if err := dst.Profile(prof, s.kind, t.Mem); err != nil {
 		return fmt.Errorf("profiling %s at %s: %w", t.Name, ref, err)
@@ -492,43 +530,35 @@ func toolchainRoots(cfg config) (goRoots []string, modCache string) {
 // GitHub Actions run, from the workflow's environment and event.
 func gitMetadata(cfg config, dir string) (membrowse.Git, error) {
 	var g membrowse.Git
-	out, err := command(cfg, dir, []string{"git", "log", "-1", "--format=%H%n%P%n%cI%n%an%n%ae%n%B"})
+	out, err := command(cfg, dir, []string{"git", "log", "-1", "--format=%H%n%cI%n%an%n%ae%n%B"})
 	if err != nil {
 		return g, err
 	}
-	f := strings.SplitN(string(out), "\n", 6)
-	if len(f) < 6 {
+	f := strings.SplitN(string(out), "\n", 5)
+	if len(f) < 5 {
 		return g, fmt.Errorf("unexpected git log output %q", out)
 	}
 	if g.Commit, err = membrowse.ParseHash(f[0]); err != nil {
 		return g, err
 	}
-	if parents := strings.Fields(f[1]); len(parents) > 0 {
-		if g.Parent, err = membrowse.ParseHash(parents[0]); err != nil {
-			return g, err
-		}
-	}
-	if g.Time, err = time.Parse(time.RFC3339, f[2]); err != nil {
+	if g.Time, err = time.Parse(time.RFC3339, f[1]); err != nil {
 		return g, err
 	}
-	g.AuthorName, g.AuthorEmail = f[3], f[4]
-	g.Message = strings.TrimRight(f[5], "\n")
-
-	// A shallow clone, as CI makes, has only as much history as it fetched.
-	out, err = command(cfg, dir, []string{"git", "rev-list", "--first-parent",
-		"--max-count=" + strconv.Itoa(membrowse.MaxAncestry), "HEAD"})
+	g.AuthorName, g.AuthorEmail = f[2], f[3]
+	g.Message = strings.TrimRight(f[4], "\n")
+	// git log shows no parents for the boundary of a shallow clone, as CI
+	// makes; the commit object still names them.
+	if out, err = command(cfg, dir, []string{"git", "cat-file", "commit", "HEAD"}); err != nil {
+		return g, err
+	}
+	parents, err := commitParents(out)
 	if err != nil {
 		return g, err
 	}
-	for _, line := range strings.Fields(string(out)) {
-		h, err := membrowse.ParseHash(line)
-		if err != nil {
-			return g, err
-		}
-		if g.Ancestry.Push(h) != nil {
-			break
-		}
+	if len(parents) > 0 {
+		g.Parent = parents[0]
 	}
+
 	if out, err = command(cfg, dir, []string{"git", "tag", "--points-at", "HEAD"}); err == nil {
 		g.Tags = strings.Fields(string(out))
 	}
@@ -545,24 +575,87 @@ func gitMetadata(cfg config, dir string) (membrowse.Git, error) {
 			}
 		}
 	}
+	var prHead string
 	if path := os.Getenv("GITHUB_EVENT_PATH"); path != "" {
 		if data, err := os.ReadFile(path); err == nil {
 			var ev struct {
 				PullRequest struct {
 					Number int    `json:"number"`
 					Title  string `json:"title"`
+					User   struct {
+						Login string `json:"login"`
+					} `json:"user"`
+					Head struct {
+						SHA string `json:"sha"`
+					} `json:"head"`
 				} `json:"pull_request"`
 				Repository struct {
 					DefaultBranch string `json:"default_branch"`
 				} `json:"repository"`
+				Forced bool `json:"forced"` // Push events only.
 			}
 			if jsonx.Decode(data, &ev, 0) == nil {
-				g.PRNumber, g.PRName = ev.PullRequest.Number, ev.PullRequest.Title
+				pr := &ev.PullRequest
+				g.PRNumber, g.PRName, g.PRAuthor, prHead = pr.Number, pr.Title, pr.User.Login, pr.Head.SHA
 				g.DefaultBranch = ev.Repository.DefaultBranch
+				// A re-run replays the push's event but resets no branch, as
+				// the membrowse tool reasons.
+				g.Forced = ev.Forced && os.Getenv("GITHUB_EVENT_NAME") == "push" &&
+					os.Getenv("GITHUB_RUN_ATTEMPT") == "1"
 			}
 		}
 	}
+	// The ancestry starts at the commit the reports are filed under: on a
+	// pull request the head, the second parent of GitHub's merge.
+	from := g.Commit
+	if len(parents) == 2 && strings.EqualFold(parents[1].String(), prHead) {
+		from = parents[1]
+	}
+	ancestry(cfg, dir, from, &g.Ancestry)
 	return g, nil
+}
+
+// ancestry sets dst to the first-parent history of commit, newest first, as
+// much of it as the portal takes, which it uses to compare past commits that
+// have no report. A shallow clone, as CI makes, is deepened first. History
+// that cannot be had is left out: it is no reason to fail.
+func ancestry(cfg config, dir string, commit membrowse.Hash, dst *membrowse.Ancestry) {
+	rev, max := commit.String(), strconv.Itoa(membrowse.MaxAncestry)
+	dst.Reset()
+	if out, err := command(cfg, dir, []string{"git", "rev-parse", "--is-shallow-repository"}); err == nil && strings.TrimSpace(string(out)) == "true" {
+		if _, err := command(cfg, dir, []string{"git", "fetch", "--no-tags", "--quiet", "--depth=" + max, "origin", rev}); err != nil {
+			fmt.Fprintf(os.Stderr, "memci: deepening %s's history for MemBrowse: %v\n", rev, err)
+		}
+	}
+	out, err := command(cfg, dir, []string{"git", "rev-list", "--first-parent", "--max-count=" + max, rev})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "memci: no MemBrowse ancestry for %s: %v\n", rev, err)
+		return
+	}
+	for _, line := range strings.Fields(string(out)) {
+		h, err := membrowse.ParseHash(line)
+		if err != nil || dst.Push(h) != nil {
+			break
+		}
+	}
+}
+
+// commitParents returns the parents a raw commit object names, in order.
+func commitParents(obj []byte) ([]membrowse.Hash, error) {
+	var parents []membrowse.Hash
+	for _, line := range strings.Split(string(obj), "\n") {
+		if line == "" {
+			break // The message follows the headers' blank line.
+		}
+		if sha, ok := strings.CutPrefix(line, "parent "); ok {
+			h, err := membrowse.ParseHash(sha)
+			if err != nil {
+				return nil, err
+			}
+			parents = append(parents, h)
+		}
+	}
+	return parents, nil
 }
 
 // saveArtifacts copies the binaries of t to its directory under
@@ -597,7 +690,8 @@ func fileSafe(name string) string {
 
 // mainPackages expands the -targets patterns to the main packages they match.
 // Only packages present on both revisions are compared; a binary that exists on
-// only one side has nothing to diff against.
+// only one side has nothing to diff against. Without a base, every main
+// package of the head is measured.
 func mainPackages(cfg config) ([]string, error) {
 	list := func(dir string) (map[string]bool, error) {
 		args := append([]string{"list", "-f", "{{if eq .Name \"main\"}}{{.ImportPath}}{{end}}"},
@@ -616,9 +710,11 @@ func mainPackages(cfg config) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listing targets at %s: %w", cfg.headRef, err)
 	}
-	base, err := list(cfg.baseDir)
-	if err != nil {
-		return nil, fmt.Errorf("listing targets at %s: %w", cfg.baseRef, err)
+	base := head
+	if cfg.baseDir != "" {
+		if base, err = list(cfg.baseDir); err != nil {
+			return nil, fmt.Errorf("listing targets at %s: %w", cfg.baseRef, err)
+		}
 	}
 	var out []string
 	for pkg := range head {

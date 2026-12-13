@@ -29,19 +29,34 @@ const (
 	headSHA  = "0123456789abcdef0123456789abcdef01234567"
 	baseSHA  = "89abcdef0123456789abcdef0123456789abcdef"
 	mergeSHA = "fedcba9876543210fedcba9876543210fedcba98"
+	// staleSHA is where a pull request started, which its base branch has
+	// moved on from since.
+	staleSHA = "1111111111111111111111111111111111111111"
+)
+
+// The head commit's details, as a workflow_run event carries them.
+const (
+	headMessage = "head message\n\nbody"
+	headTime    = "2026-12-01T10:00:00Z"
 )
 
 // runEvent writes a workflow_run event as GitHub would and returns its path.
 func runEvent(t *testing.T, event, headRepo string, prs ...map[string]any) string {
 	t.Helper()
-	ev := map[string]any{
+	return writeEvent(t, map[string]any{
 		"workflow_run": map[string]any{
 			"event": event, "head_sha": headSHA, "head_branch": "feature",
 			"head_repository": map[string]any{"full_name": headRepo},
-			"pull_requests":   prs,
+			"head_commit": map[string]any{"id": headSHA, "message": headMessage, "timestamp": headTime,
+				"author": map[string]any{"name": "Head Author", "email": "head@example.com"}},
+			"pull_requests": prs,
 		},
 		"repository": map[string]any{"full_name": "owner/repo", "default_branch": "main"},
-	}
+	})
+}
+
+func writeEvent(t *testing.T, ev map[string]any) string {
+	t.Helper()
 	b, err := json.Marshal(ev)
 	if err != nil {
 		t.Fatal(err)
@@ -62,7 +77,17 @@ func hash(s string) membrowse.Hash {
 }
 
 func pr(n int) map[string]any {
-	return map[string]any{"number": n, "base": map[string]any{"sha": baseSHA}}
+	return map[string]any{"number": n, "base": map[string]any{"sha": staleSHA}}
+}
+
+// withHead returns id with the details of runEvent's head commit.
+func withHead(id identity) identity {
+	ts, err := time.Parse(time.RFC3339, headTime)
+	if err != nil {
+		panic(err)
+	}
+	id.message, id.time, id.authorName, id.authorEmail = headMessage, ts, "Head Author", "head@example.com"
+	return id
 }
 
 func TestRunIdentity(t *testing.T) {
@@ -73,11 +98,21 @@ func TestRunIdentity(t *testing.T) {
 		err  string
 	}{
 		{name: "push", path: func(t *testing.T) string { return runEvent(t, "push", "owner/repo") },
-			want: identity{commit: hash(headSHA), branch: "feature", repository: "owner/repo", defaultBranch: "main"}},
+			want: withHead(identity{commit: hash(headSHA), branch: "feature", repository: "owner/repo", defaultBranch: "main"})},
+		// The parent is the run's, not where the pull request started.
 		{name: "pull request", path: func(t *testing.T) string { return runEvent(t, "pull_request", "owner/repo", pr(7)) },
-			want: identity{commit: hash(headSHA), branch: "feature", repository: "owner/repo", defaultBranch: "main", pr: 7, base: hash(baseSHA)}},
+			want: withHead(identity{commit: hash(headSHA), branch: "feature", repository: "owner/repo", defaultBranch: "main", pr: 7})},
 		{name: "pull request unlisted", path: func(t *testing.T) string { return runEvent(t, "pull_request", "Owner/Repo") },
-			want: identity{commit: hash(headSHA), branch: "feature", repository: "owner/repo", defaultBranch: "main"}},
+			want: withHead(identity{commit: hash(headSHA), branch: "feature", repository: "owner/repo", defaultBranch: "main"})},
+		// Details of a commit other than the head are not the head's.
+		{name: "other head commit", path: func(t *testing.T) string {
+			return writeEvent(t, map[string]any{
+				"workflow_run": map[string]any{"event": "push", "head_sha": headSHA, "head_branch": "main",
+					"head_repository": map[string]any{"full_name": "owner/repo"},
+					"head_commit":     map[string]any{"id": mergeSHA, "message": "other", "timestamp": headTime}},
+				"repository": map[string]any{"full_name": "owner/repo"},
+			})
+		}, want: identity{commit: hash(headSHA), branch: "main", repository: "owner/repo"}},
 		{name: "fork", path: func(t *testing.T) string { return runEvent(t, "pull_request", "stranger/repo", pr(7)) }, err: "fork"},
 		{name: "dispatch", path: func(t *testing.T) string { return runEvent(t, "workflow_dispatch", "owner/repo") }, err: "workflow_dispatch"},
 		{name: "not workflow_run", path: func(t *testing.T) string {
@@ -102,12 +137,13 @@ func TestRunIdentity(t *testing.T) {
 }
 
 // fixtureRun is a run as a measuring job writes it, with what a pull request
-// run measured: GitHub's merge commit, and the event's PR details.
+// run measured: GitHub's merge commit, the base it measured against, and the
+// event's PR details.
 func fixtureRun() *Run {
 	merge := hash(mergeSHA)
-	g := membrowse.Git{Commit: merge, Parent: merge, Message: "m", Time: time.Unix(0, 0).UTC(),
+	g := membrowse.Git{Commit: merge, Parent: hash(baseSHA), Message: "m", Time: time.Unix(0, 0).UTC(),
 		Branch: "spoofed", Repository: "stranger/repo", DefaultBranch: "main", AuthorName: "a", AuthorEmail: "a@b",
-		PRNumber: 999, PRName: "title", Tags: []string{"v1"}}
+		PRNumber: 999, PRName: "title", PRAuthor: "octocat", Tags: []string{"v1"}}
 	g.Ancestry.Push(merge)
 	return &Run{
 		Version: runVersion, Tool: "v1", Marker: defaultMarker, BaseRef: "main", HeadRef: "feature", Top: 25,
@@ -305,6 +341,11 @@ func TestPublish(t *testing.T) {
 	if !strings.HasPrefix(comment, defaultMarker+"\n") || !strings.Contains(comment, "**MemBrowse:** [<code>pico</code>]("+comparison+")") {
 		t.Errorf("the comment does not link the report:\n%s", comment)
 	}
+	// The exceeded budget is named beside the link, as text.
+	if !strings.Contains(html.UnescapeString(comment), "(budget <code>flash\uFFFD::error::forged</code> exceeded in <code>FLASH</code>)") ||
+		strings.Contains(comment, "\n::") {
+		t.Errorf("the comment does not name the exceeded budget as text:\n%s", comment)
+	}
 	if len(p.reqs) != 3 || p.reqs[0].URL.Path != "/upload" || p.reqs[1].URL.Path != "/upload" || p.reqs[2].URL.Path != "/metrics" {
 		t.Fatalf("%d requests; want /upload refused once, then /upload and /metrics", len(p.reqs))
 	}
@@ -332,22 +373,27 @@ func TestPublish(t *testing.T) {
 // TestUploadIdentity checks an upload is filed under the event's identity,
 // not the one the run claims, unless memci runs outside GitHub Actions.
 func TestUploadIdentity(t *testing.T) {
+	// The run's ancestry starts at the merge commit it measured, which a
+	// report filed under the head cannot carry.
 	for _, c := range []struct {
-		name  string
-		event func(t *testing.T)
-		want  map[string]any // Fields of git; nil value: absent.
+		name     string
+		event    func(t *testing.T)
+		want     map[string]any // Fields of git; nil value: absent.
+		ancestry bool
 	}{
 		{"push", func(t *testing.T) { publishEnv(t, runEvent(t, "push", "owner/repo")) },
 			map[string]any{"commit_hash": headSHA, "branch_name": "feature", "repository": "owner/repo",
-				"base_commit_hash": mergeSHA, "pr_number": nil, "pr_name": nil, "commit_message": "m"}},
+				"base_commit_hash": baseSHA, "pr_number": nil, "pr_name": nil, "pr_author_name": nil, "commit_message": headMessage,
+				"commit_timestamp": headTime, "author_name": "Head Author", "author_email": "head@example.com"}, false},
 		{"pull request", func(t *testing.T) { publishEnv(t, runEvent(t, "pull_request", "owner/repo", pr(7))) },
 			map[string]any{"commit_hash": headSHA, "branch_name": "feature", "repository": "owner/repo",
-				"base_commit_hash": baseSHA, "pr_number": "7", "pr_name": "title"}},
+				"base_commit_hash": baseSHA, "pr_number": "7", "pr_name": "title", "pr_author_name": "octocat",
+				"commit_message": headMessage}, false},
 		{"local", func(t *testing.T) {
 			publishEnv(t, "")
 			t.Setenv("GITHUB_ACTIONS", "")
 			t.Setenv("GITHUB_EVENT_NAME", "")
-		}, map[string]any{"commit_hash": mergeSHA, "branch_name": "spoofed", "pr_number": "999"}},
+		}, map[string]any{"commit_hash": mergeSHA, "branch_name": "spoofed", "pr_number": "999", "commit_message": "m"}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			p, api := okPortal(t, `{}`)
@@ -360,6 +406,20 @@ func TestUploadIdentity(t *testing.T) {
 				if got, ok := git[k]; want == nil && ok || want != nil && got != want {
 					t.Errorf("%s = %v, want %v", k, got, want)
 				}
+			}
+			if _, ok := git["ancestry"]; ok != c.ancestry {
+				t.Errorf("ancestry sent: %v, want %v", ok, c.ancestry)
+			}
+			// The repository is named again beside git, alike.
+			var doc struct {
+				Metadata struct {
+					Repository struct {
+						Name string `json:"name"`
+					} `json:"repository"`
+				} `json:"metadata"`
+			}
+			if err := json.Unmarshal(p.got[0], &doc); err != nil || doc.Metadata.Repository.Name != git["repository"] {
+				t.Errorf("metadata.repository %q, git.repository %v, %v", doc.Metadata.Repository.Name, git["repository"], err)
 			}
 			if !bytes.Contains(p.got[0], []byte(`"entry_point":18446744073709551615`)) {
 				t.Errorf("the analysis did not pass through exactly:\n%s", p.got[0])

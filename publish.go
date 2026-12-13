@@ -30,7 +30,8 @@ import (
 //   - In GitHub Actions it uploads from a workflow_run job only, and refuses a
 //     run from a fork: the project's key does not vouch for a stranger's build.
 //   - Which commit, branch and pull request an upload is filed under comes
-//     from the event GitHub wrote, not from FILE.
+//     from the event GitHub wrote, not from FILE, and so do the commit's
+//     message, author and time when the event has them.
 //   - The bodies are memci's own, built from the run's typed fields.
 //
 // A link the portal sends is kept only if it is a plain URL on the portal's
@@ -48,12 +49,20 @@ type identity struct {
 	branch        string
 	repository    string
 	defaultBranch string
-	pr            int            // 0: not a pull request.
-	base          membrowse.Hash // The pull request's base commit; zero keeps the run's.
+	pr            int // 0: not a pull request.
+	// The commit's details, from the event's head_commit; message is "" when
+	// the event has none for the commit, and the run's are kept.
+	message, authorName, authorEmail string
+	time                             time.Time
 }
 
-// apply files g under id.
+// apply files g under id. The parent is the run's: the base it measured
+// against, which the event does not name.
 func (id *identity) apply(g *membrowse.Git) {
+	if anc := g.Ancestry.Hashes(); len(anc) > 0 && anc[0] != id.commit {
+		// The portal takes an ancestry only from the commit filed.
+		g.Ancestry.Reset()
+	}
 	g.Commit = id.commit
 	g.Repository = id.repository
 	if id.branch != "" {
@@ -62,8 +71,9 @@ func (id *identity) apply(g *membrowse.Git) {
 	if id.defaultBranch != "" {
 		g.DefaultBranch = id.defaultBranch
 	}
-	if !id.base.IsZero() {
-		g.Parent = id.base
+	if id.message != "" {
+		g.Message, g.Time = id.message, id.time
+		g.AuthorName, g.AuthorEmail = id.authorName, id.authorEmail
 	}
 	g.PRNumber = id.pr // A report names a pull request only with its number.
 }
@@ -73,8 +83,9 @@ func (id *identity) apply(g *membrowse.Git) {
 // event other than push and pull_request.
 //
 // A pull request run measured GitHub's merge of the head into the base, so its
-// uploads are filed under the head commit with the base as their parent, which
-// is how the portal compares a pull request.
+// uploads are filed under the head commit, with that commit's message, author
+// and time, and the base the run measured against as their parent, which is
+// how the portal compares a pull request.
 func runIdentity(path string) (identity, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -88,11 +99,17 @@ func runIdentity(path string) (identity, error) {
 			HeadRepository struct {
 				FullName string `json:"full_name"`
 			} `json:"head_repository"`
+			HeadCommit struct {
+				ID        string `json:"id"`
+				Message   string `json:"message"`
+				Timestamp string `json:"timestamp"`
+				Author    struct {
+					Name  string `json:"name"`
+					Email string `json:"email"`
+				} `json:"author"`
+			} `json:"head_commit"`
 			PullRequests []struct {
 				Number int `json:"number"`
-				Base   struct {
-					SHA string `json:"sha"`
-				} `json:"base"`
 			} `json:"pull_requests"`
 		} `json:"workflow_run"`
 		Repository struct {
@@ -122,12 +139,14 @@ func runIdentity(path string) (identity, error) {
 		repository:    ev.Repository.FullName,
 		defaultBranch: ev.Repository.DefaultBranch,
 	}
-	if run.Event == "pull_request" && len(run.PullRequests) > 0 {
-		pr := &run.PullRequests[0]
-		id.pr = pr.Number
-		if base, err := membrowse.ParseHash(pr.Base.SHA); err == nil {
-			id.base = base
+	if c := &run.HeadCommit; strings.EqualFold(c.ID, run.HeadSHA) && c.Message != "" {
+		if t, err := time.Parse(time.RFC3339, c.Timestamp); err == nil {
+			id.message, id.time = c.Message, t
+			id.authorName, id.authorEmail = c.Author.Name, c.Author.Email
 		}
+	}
+	if run.Event == "pull_request" && len(run.PullRequests) > 0 {
+		id.pr = run.PullRequests[0].Number
 	}
 	return id, nil
 }
@@ -278,7 +297,8 @@ type uploader struct {
 }
 
 // report posts body, target's report, and returns the Markdown linking its
-// comparison at the portal, or saying it is queued; "" for neither.
+// comparison at the portal, or saying it is queued, and naming the budgets it
+// exceeds; "" for none of them.
 func (u *uploader) report(target string) (string, error) {
 	status, resp, err := u.post(membrowse.PathUpload)
 	if err != nil {
@@ -289,28 +309,33 @@ func (u *uploader) report(target string) (string, error) {
 		return "", err
 	}
 	d := &r.Data
-	if d.Alerts != nil {
-		for _, b := range d.Alerts.Budgets {
-			// Quoted, so no line of the portal's text can pass for a workflow
-			// command.
-			fmt.Fprintf(u.log, "::warning::MemBrowse budget %q of %q exceeded in %q\n", b.Name, target, b.ExceededRegions)
-		}
-	}
+	var text string
 	link, linked := portalLink(d.ComparisonURL, u.api)
 	switch {
 	case d.Deferred():
 		fmt.Fprintf(u.log, "memci: report of %q queued: %q\n", target, d.Reason)
-		return literal(target) + " queued until its base commit has a report", nil
+		text = literal(target) + " queued until its base commit has a report"
 	case linked:
 		fmt.Fprintf(u.log, "memci: report of %q uploaded: %s\n", target, link)
-		return "[" + literal(target) + "](" + link + ")", nil
+		text = "[" + literal(target) + "](" + link + ")"
 	case d.ComparisonURL != "":
 		fmt.Fprintf(u.log, "::warning::MemBrowse sent %q a comparison link outside %s, which is left out: %q\n",
 			target, u.api.Hostname(), d.ComparisonURL)
 	default:
 		fmt.Fprintf(u.log, "memci: report of %q uploaded\n", target)
 	}
-	return "", nil
+	if d.Alerts.Exceeded() {
+		for _, b := range d.Alerts.Budgets {
+			// Quoted, so no line of the portal's text can pass for a workflow
+			// command, and rendered as text in the report.
+			fmt.Fprintf(u.log, "::warning::MemBrowse budget %q of %q exceeded in %q\n", b.Name, target, b.ExceededRegions)
+			if text == "" {
+				text = literal(target)
+			}
+			text += " (budget " + literal(b.Name) + " exceeded in " + literal(strings.Join(b.ExceededRegions, ", ")) + ")"
+		}
+	}
+	return text, nil
 }
 
 // metrics posts body, n metrics of target.
