@@ -247,6 +247,16 @@ func TestSizerMeasure(t *testing.T) {
 		}
 	}
 
+	// -identical marks the report identical whatever the builds measure, and
+	// still compares them.
+	idCfg := cfg
+	idCfg.identical = true
+	forced, err := (&sizer{kind: footprint.KindSymbol}).measure(idCfg, fw, blink, blinky)
+	if err != nil || !forced.Identical || forced.MemoryAnalysis != nil || len(forced.Changes) == 0 {
+		t.Errorf("-identical: %v; identical %v with %d bytes of analysis, %d changes",
+			err, forced.Identical, len(forced.MemoryAnalysis), len(forced.Changes))
+	}
+
 	// A region the head's script renames is gone, and the new name new.
 	cfg.baseDir = t.TempDir()
 	writeFiles(t, cfg.baseDir, map[string]string{"nrf52.ld": strings.Replace(elftest.NRF52Script, "FLASH_TEXT", "FLASH", 1)})

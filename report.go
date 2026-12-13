@@ -41,7 +41,11 @@ func sizeSection(r *Run, links map[string]string) section {
 			uploads = append(uploads, link)
 		}
 		if t.HeadOnly {
-			fresh = append(fresh, literal(t.Name)+" ("+humanBytes(float64(t.Head))+")")
+			size := humanBytes(float64(t.Head))
+			if t.Identical { // Not built, by -identical.
+				size = "not built: identical to its parent"
+			}
+			fresh = append(fresh, literal(t.Name)+" ("+size+")")
 			continue
 		}
 		compared = append(compared, t)

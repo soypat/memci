@@ -334,6 +334,7 @@ go run github.com/soypat/memci@latest -base /tmp/base -targets ./cmd/...
 | `-o` | | Write the report here instead of stdout. |
 | `-data` | | Also write what was measured here, as JSON, for `-publish`. The action sets it. |
 | `-artifacts-dir` | | Copy the files each target's `upload_artifacts` names here, a directory per target. The action sets it. |
+| `-identical` | `false` | Mark every MemBrowse report identical to its parent's, for a commit no build depends on, such as a docs-only one: no analysis is sent, and MemBrowse reuses the parent's. Without `-base`, a target there for its report alone is not built. |
 | `-publish` | | Render the report of the run `-data` wrote to this file, and do nothing else. With `MEMBROWSE_API_KEY` set, first [upload](#uploading) the run and link the reports. |
 | `-membrowse-url` | `https://api.membrowse.com` | MemBrowse origin for `-publish`. |
 

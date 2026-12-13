@@ -410,6 +410,17 @@ func TestUploadIdentity(t *testing.T) {
 			if _, ok := git["ancestry"]; ok != c.ancestry {
 				t.Errorf("ancestry sent: %v, want %v", ok, c.ancestry)
 			}
+			// The repository is named again beside git, alike.
+			var doc struct {
+				Metadata struct {
+					Repository struct {
+						Name string `json:"name"`
+					} `json:"repository"`
+				} `json:"metadata"`
+			}
+			if err := json.Unmarshal(p.got[0], &doc); err != nil || doc.Metadata.Repository.Name != git["repository"] {
+				t.Errorf("metadata.repository %q, git.repository %v, %v", doc.Metadata.Repository.Name, git["repository"], err)
+			}
 			if !bytes.Contains(p.got[0], []byte(`"entry_point":18446744073709551615`)) {
 				t.Errorf("the analysis did not pass through exactly:\n%s", p.got[0])
 			}

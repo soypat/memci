@@ -241,6 +241,13 @@ func measureSize(cfg config, run *Run, kind footprint.Kind, targets []target, di
 		run.Git = gitRunOf(&git)
 	}
 	for i, t := range targets {
+		if cfg.identical && t.Membrowse && t.headOnly {
+			// Its report reuses its parent's and nothing compares it: there
+			// is nothing to build it for.
+			run.Targets = append(run.Targets, TargetRun{Name: t.Name, Build: t.Build, Mem: t.Mem,
+				HeadOnly: true, Membrowse: true, Identical: true})
+			continue
+		}
 		var basePath string
 		if !t.headOnly {
 			if err := build(cfg, t, cfg.baseDir); err != nil {
@@ -297,6 +304,7 @@ func (s *sizer) measure(cfg config, t target, basePath, headPath string) (Target
 			tr.Identical = bytes.Equal(s.baseBuf, s.headBuf)
 		}
 	}
+	tr.Identical = tr.Identical || t.Membrowse && cfg.identical
 	if t.Membrowse && !tr.Identical {
 		tr.MemoryAnalysis = bytes.Clone(s.headBuf)
 	}

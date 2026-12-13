@@ -324,6 +324,25 @@ func TestEndToEndNoBase(t *testing.T) {
 	}
 }
 
+// TestIdenticalNotBuilt checks -identical without a base builds no target
+// that is there for its MemBrowse report alone: the report reuses its
+// parent's, and nothing compares it.
+func TestIdenticalNotBuilt(t *testing.T) {
+	dir := t.TempDir()
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "commit", "-q", "--allow-empty", "-m", "docs")
+	cfg := config{headDir: dir, headRef: "pr", kind: "package", marker: defaultMarker, identical: true,
+		// A build that fails: -identical must not run it.
+		targetsJSON: `[{"name": "fw", "build": "false", "elf": "fw.elf", "membrowse": true}]`}
+	r, report := measureRun(t, cfg)
+	if len(r.Targets) != 1 || !r.Targets[0].Identical || r.Targets[0].MemoryAnalysis != nil || r.Git == nil {
+		t.Errorf("targets %+v, git %+v; want fw reported identical, unbuilt", r.Targets, r.Git)
+	}
+	if got := html.UnescapeString(report); !strings.Contains(got, "<code>fw</code> (not built: identical to its parent)") {
+		t.Errorf("report does not say fw was not built:\n%s", got)
+	}
+}
+
 // measureRun measures cfg, and returns what it measured and its report,
 // checking both survive memci.json: what publish reads renders the same.
 func measureRun(t *testing.T, cfg config) (*Run, string) {

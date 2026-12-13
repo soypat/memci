@@ -137,6 +137,18 @@ func (m *Metadata) write(w *jsonx.Writer) {
 	w.Key("build_failed")
 	w.Bool(m.BuildFailed)
 	g := &m.Git
+	if g.Repository != "" {
+		// As the membrowse tool sends it, beside git's own copy.
+		w.Key("repository")
+		w.BeginObject()
+		w.Key("name")
+		w.String(g.Repository)
+		if g.DefaultBranch != "" {
+			w.Key("default_branch")
+			w.String(g.DefaultBranch)
+		}
+		w.EndObject()
+	}
 	w.Key("git")
 	w.BeginObject()
 	w.Key("commit_hash")
