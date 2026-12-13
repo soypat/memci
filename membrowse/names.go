@@ -163,9 +163,12 @@ func bindName(b xobj.Bind) string {
 	return "UNKNOWN"
 }
 
-func symTypeName(fn bool) string {
-	if fn {
+func symTypeName(s *xobj.Symbol) string {
+	switch {
+	case s.Func:
 		return "FUNC"
+	case s.Untyped:
+		return "NOTYPE"
 	}
 	return "OBJECT"
 }

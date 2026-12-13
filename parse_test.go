@@ -105,7 +105,7 @@ func TestBenchRowsSplitsMetrics(t *testing.T) {
 		"BenchmarkFoo-8   	 1000000	      1043 ns/op	     128 B/op	       2 allocs/op",
 		"BenchmarkFoo-8   	 1000000	      1043 ns/op	     128 B/op	       5 allocs/op"))
 
-	byteRows, allocRows := benchRows(base, head)
+	byteRows, allocRows := benchRows(benchResults(base, head))
 	for _, r := range byteRows {
 		if r.Unit != "B/op" {
 			t.Errorf("byte row carries unit %q", r.Unit)
@@ -133,7 +133,7 @@ func TestBenchRowsSplitsMetrics(t *testing.T) {
 // and not the other.
 func TestBenchRowsOnlyMeasuredMetrics(t *testing.T) {
 	m := parseString(t, sampleLog)
-	byteRows, allocRows := benchRows(m, m)
+	byteRows, allocRows := benchRows(benchResults(m, m))
 	countNoMem := func(rows []Row) int {
 		n := 0
 		for _, r := range rows {

@@ -8,41 +8,41 @@ empty report means nothing got worse. Below is an example memci comment on a PR 
 
 ## [memci](https://github.com/soypat/memci) size/alloc report `add-json-encoding` vs. `main`
 
-Binary size: `httpsrv` +258.52 KiB, `httpsrv-mem` +184.92 KiB. Allocations +1 allocs/op, +72 B/op across 1 benchmark.
+Binary size: `httpsrv` +258.44 KiB, `httpsrv-mem` +184.92 KiB. Allocations +1 allocs/op, +72 B/op across 1 benchmark.
 
 **Totals**
 
 | target | flags | base | head | Δ |  |
 | --- | --- | ---: | ---: | ---: | ---: |
-| httpsrv |  | 8.01 MiB | 8.26 MiB | +258.52 KiB | +3.2% |
-| httpsrv-mem | `-mem` | 37.79 MiB | 37.97 MiB | +184.92 KiB | +0.5% |
+| `httpsrv` |  | 8.01 MiB | 8.26 MiB | +258.44 KiB | +3.2% |
+| `httpsrv-mem` | `-mem` | 37.79 MiB | 37.97 MiB | +184.92 KiB | +0.5% |
 
 _`-mem`: counts only the loadable image and `.bss`, usually used for firmware images._
 
 <details>
 <summary>Breakdown by package</summary>
 
-**httpsrv — +258.52 KiB**
+**`httpsrv` — +258.44 KiB**
 
-`go build -trimpath -buildvcs=false -o httpsrv.elf .`
-
-| package | base | head | Δ |  |
-| --- | ---: | ---: | ---: | ---: |
-| [unattributed] | 4.96 MiB | 5.11 MiB | +147.45 KiB | +2.9% |
-| encoding/json | — | 57.71 KiB | +57.71 KiB | new |
-
-_22 smaller change(s) not shown._
-
-**httpsrv-mem — +184.92 KiB**
-
-`go build -trimpath -buildvcs=false -o mem.elf .`
+`go build -o httpsrv.elf .`
 
 | package | base | head | Δ |  |
 | --- | ---: | ---: | ---: | ---: |
-| [unattributed] | 2.49 MiB | 2.56 MiB | +73.67 KiB | +2.9% |
-| encoding/json | — | 57.86 KiB | +57.86 KiB | new |
+| `[unattributed]` | 4.96 MiB | 5.11 MiB | +147.36 KiB | +2.9% |
+| `encoding/json` | — | 57.71 KiB | +57.71 KiB | new |
 
-_22 smaller change(s) not shown._
+_21 smaller change(s) not shown._
+
+**`httpsrv-mem` — +184.92 KiB**
+
+`go build -o mem.elf .`
+
+| package | base | head | Δ |  |
+| --- | ---: | ---: | ---: | ---: |
+| `[unattributed]` | 2.49 MiB | 2.56 MiB | +73.67 KiB | +2.9% |
+| `encoding/json` | — | 57.86 KiB | +57.86 KiB | new |
+
+_21 smaller change(s) not shown._
 
 </details>
 
@@ -50,7 +50,7 @@ _22 smaller change(s) not shown._
 
 | Package | Benchmark | base | head | Δ |  |
 | --- | --- | ---: | ---: | ---: | ---: |
-| . | BenchmarkGreet | 1 | 2 | +1 | +100.0% |
+| `.` | `BenchmarkGreet` | 1 | 2 | +1 | +100.0% |
 
 **B/op**
 
@@ -58,7 +58,7 @@ _Changes below 8 bytes or 1% are omitted as measurement noise._
 
 | Package | Benchmark | base | head | Δ |  |
 | --- | --- | ---: | ---: | ---: | ---: |
-| . | BenchmarkGreet | 16 | 88 | +72 | +450.0% |
+| `.` | `BenchmarkGreet` | 16 | 88 | +72 | +450.0% |
 
 ---
 
@@ -75,6 +75,14 @@ front of the fold; which package it came from is one click down, so a repo with
 a dozen binaries still opens with an answer rather than with a wall of tables.
 
 With several targets the totals sit next to each other, above the same fold.
+So does the use of each memory region of a target with a [linker
+script](#memory-regions), when it changed.
+
+Every name in the report — of targets, symbols, packages, files, benchmarks,
+branches, and the build commands — is shown as inline code, with each
+punctuation character written as a character reference. The change being
+measured chose those names, and the report is posted as the repository's bot,
+so none of them can make it link, mention or format anything.
 
 It deliberately does not report `ns/op`. Timings measure the runner; `B/op`,
 `allocs/op` and binary bytes measure the code.
@@ -88,9 +96,10 @@ produced by a different Go version. On a pull request the base is the first
 parent of GitHub's merge commit, so a re-run compares the same pair even after
 the base branch has moved.
 
-Binary size comes from [`bindiff`](https://github.com/soypat/tinyboot), which
-attributes every byte of an ELF to a segment, section, symbol, package, source
-file or line.
+Each binary is read once, with [tinyboot](https://github.com/soypat/tinyboot)'s
+ELF and WebAssembly readers, and every byte of it is attributed to a segment,
+section, symbol, package, source file or line, as tinyboot's `bindiff` command
+does; memci's tests hold the two to the same numbers.
 
 ## Targets
 
@@ -126,7 +135,7 @@ a size change.
 which is what ships; a binary's `.bss` is a virtual reservation nobody pays for,
 and the Go runtime alone reserves tens of megabytes of untouched `.noptrbss`
 that would swamp the total and dilute every percentage in the table. With `mem`
-it is the **loadable image plus `.bss`** (bindiff's `-mem`), because on a device
+it is the **loadable image plus `.bss`**, because on a device
 that is the memory that has to exist. It is also the reproducible measure for a
 toolchain without `-trimpath`, such as TinyGo: the checkout path reaches the
 DWARF, so two builds of identical source differ by the length of the directory
@@ -144,9 +153,11 @@ exact and have no tolerance applied.
 ## Use it
 
 The measuring job runs PR code, so it gets no write permissions and no
-secrets. A second, privileged workflow posts the report and, if given a key,
-uploads [MemBrowse](#membrowse) reports. This is the standard split for
-`pull_request_target`-free commenting and is why there are two files.
+secrets. It keeps what it measured as `memci.json`, in the `memci-report`
+artifact. A second, privileged workflow reads that file, uploads
+[MemBrowse](#membrowse) reports if given a key, and renders and posts the
+comment. This is the standard split for `pull_request_target`-free commenting
+and is why there are two files.
 
 `.github/workflows/memci.yml`:
 
@@ -201,12 +212,15 @@ the repository's own branches only. Drop the second file if the job summary is
 enough; the first one writes the report there either way. memci/publish was
 called memci/comment before it uploaded.
 
+Keep both on the same release of memci. memci/publish reads the `memci.json`
+of its own release only, and says so when a run's is of another.
+
 ### Action inputs
 
 | input | default | |
 |---|---|---|
 | `args` | | Flags for memci, below. |
-| `bindiff` | `github.com/soypat/tinyboot/cmd/bindiff@latest` | Installed if it contains `@`, otherwise run as a command. |
+| `bindiff` | | Deprecated and ignored: memci sizes binaries itself. |
 | `targets` | | The build list: a JSON array, or the path of a `.json` file in the repo holding one. Without one, every main package gets a host build. |
 
 Those are the whole surface: `targets` says what to build, `args` says how memci
@@ -271,7 +285,7 @@ comparing it, and its build failing on a base that never had it is no error.
 This is what lets the PR that adds a target, or the whole file, pass. An inline
 list has no base copy, so every target in it is built on both sides.
 
-The publish workflow above is unchanged: the report is one artifact either way.
+The publish workflow above is unchanged: the run is one artifact either way.
 
 ### Artifacts
 
@@ -282,14 +296,12 @@ with a directory per target:
 {"name": "firmware",
  "build": "tinygo build -o fw.elf -target=pico ./cmd/fw",
  "elf": "fw.elf",
- "upload_artifacts": ["elf", "bindiff"]}
+ "upload_artifacts": ["elf"]}
 ```
 
 | entry | files |
 |---|---|
 | `elf` | `base-fw.elf` and `head-fw.elf`, the binaries measured |
-| `bindiff` | `bindiff.json`, bindiff's diff of them |
-| `all` | both |
 
 A target new in the PR's build list has no base build, so only its head binary
 is kept.
@@ -317,41 +329,45 @@ go run github.com/soypat/memci@latest -base /tmp/base -targets ./cmd/...
 | `-tol-pct` | `1` | Ignore `B/op` changes below this percentage. |
 | `-top` | `25` | Rows per table, largest changes first. |
 | `-fail-on-growth` | `-1` | Exit non-zero past this many bytes of growth, per target. |
-| `-bindiff` | `bindiff` | Command to run; may include arguments, e.g. `go run ./cmd/bindiff`. |
-| `-membrowse-dir` | | Also write [MemBrowse](#membrowse) upload bodies to this directory. The action sets it. |
+| `-title` | | Report heading, instead of one naming both revisions. |
+| `-marker` | `<!-- memci -->` | HTML comment the report starts with, which memci/publish finds its comment by: letters, digits, spaces and `-_.:/=`. |
+| `-o` | | Write the report here instead of stdout. |
+| `-data` | | Also write what was measured here, as JSON, for `-publish`. The action sets it. |
 | `-artifacts-dir` | | Copy the files each target's `upload_artifacts` names here, a directory per target. The action sets it. |
-| `-membrowse-upload` | | Send the bodies `-membrowse-dir` wrote to this directory to MemBrowse, and do nothing else. The key is read from `MEMBROWSE_API_KEY`. |
-| `-membrowse-url` | `https://api.membrowse.com` | MemBrowse origin for `-membrowse-upload`. |
+| `-publish` | | Render the report of the run `-data` wrote to this file, and do nothing else. With `MEMBROWSE_API_KEY` set, first [upload](#uploading) the run and link the reports. |
+| `-membrowse-url` | `https://api.membrowse.com` | MemBrowse origin for `-publish`. |
 
 `-kind` is worth tuning to the binary. For firmware, `segment` is the flash
 footprint and `package` explains it. For host binaries much of the file is
-DWARF, which lands in bindiff's `[unattributed]` rows.
-
-Inside tinyboot itself, point `-bindiff` at the local copy rather than
-installing one:
-
-```sh
-go run github.com/soypat/memci@latest -base /tmp/base -targets ./cmd/... \
-  -bindiff "go run ./cmd/bindiff"
-```
+DWARF, which lands in the `[unattributed]` rows.
 
 ## MemBrowse
 
 A target with `"membrowse": true` gets a [MemBrowse](https://membrowse.com)
-report of its head build. memci writes the request bodies to
-`-membrowse-dir DIR`, the action puts them in the `memci-report` artifact
-beside the report, and [memci/publish uploads them](#uploading):
+report of its head build. memci keeps it in `memci.json`, and
+[memci/publish uploads it](#uploading):
 
-- `<target>.upload.json` for each such target: the memory regions, the sections
-  placed in them, every function and data object, and the program headers.
-  Functions carry the source file and line the DWARF line table gives them. When the base is the
+- A report for each such target: the memory regions, the sections
+  placed in them, every function, data object and linker-defined symbol (such
+  as `__isr_vector`), and the program headers. A symbol's address is its ELF
+  value, odd for an ARM Thumb function, as the MemBrowse CLI reports it.
+  Functions carry the source file and line the DWARF line table gives them,
+  named the same on every machine: relative to the checkout
+  (`internal/jsonx/jsonx.go`), by import path for Go's and TinyGo's sources
+  (`encoding/json/encode.go`, `runtime/gc_blocks.go`), by module path without
+  the version for dependencies (`github.com/soypat/tinyboot/build/xelf/file.go`),
+  and relative to TinyGo's root for its C libraries
+  (`lib/compiler-rt-builtins/arm/aeabi_memcpy.S`). When the base is the
   head's parent and both builds have the same footprint, the report is marked
   `identical` and carries no analysis.
-- `metrics.json` with each benchmark's median `B/op` and `allocs/op`, attached
-  to the first such target. More than 200 metrics spill into `metrics.2.json`
-  and on.
+- Each benchmark's median `B/op` and `allocs/op` as metrics of the first such
+  target, 200 to a request.
 
-Regions come from the target's linker script, named by two more fields:
+### Memory regions
+
+Regions come from the target's linker script, named by two more fields. The
+report then has a table of the regions whose use changed, with each one's size,
+and a MemBrowse report places the sections in them:
 
 ```json
 {"name": "pico",
@@ -366,7 +382,8 @@ Regions come from the target's linker script, named by two more fields:
 it are expanded. An `INCLUDE` is looked for beside the script, in the directory
 above it (where TinyGo's `targets/` live) and in the checkout. `defsym` defines
 the symbols the script expects from the linker's command line. A target without
-`ld`, such as a host binary, gets regions inferred from its loadable segments.
+`ld`, such as a host binary, gets no regions table, and its MemBrowse report
+infers regions from its loadable segments.
 
 `setup-tinygo` does not set `TINYGOROOT`; a step before memci's can:
 
@@ -387,8 +404,19 @@ the memci workflow is then uploaded once it finishes: a push records its commit,
 and a pull request is filed under its head commit with its base as the parent,
 which is how MemBrowse compares one.
 
-The bodies come from a job that ran PR code, and the publish job holds the key,
-so:
+The pull request's comment then ends with a link to each target's comparison
+at MemBrowse:
+
+> **MemBrowse:** [`pico`](https://membrowse.com/…/compare?head=…&base=…)
+
+Nothing needs setting for it: the portal answers each upload with its link. A
+link is used only if it leads to the portal's own domain. MemBrowse's own
+actions take a `MEMBROWSE_API_URL` variable; that is the API server, which
+memci's `-membrowse-url` sets, and is only needed for a portal other than
+membrowse.com.
+
+`memci.json` comes from a job that ran PR code, and the publish job holds the
+key, so:
 
 - The publish job never runs code from the run it publishes. It builds memci
   from the action's own source, and memci reads the key from its environment
@@ -396,12 +424,14 @@ so:
 - A run from a fork is not uploaded: its pull request gets the comment only.
   GitHub hands a `workflow_run` job secrets even when a fork started the run, so
   memci/publish skips such runs and memci refuses them as well.
-- memci sends only the fields it writes itself, and files each body under the
-  commit, branch, repository and pull request GitHub's event names rather than
-  the ones the body claims.
+- memci refuses a `memci.json` it would not have written: of another version,
+  with a field it does not know, or past its bounds. It builds each request
+  from the file's checked fields, and files it under the commit, branch,
+  repository and pull request GitHub's event names rather than the ones the
+  file claims.
 
 memci/publish builds memci with the runner's Go, which GitHub-hosted runners
-have. Outside GitHub Actions, `MEMBROWSE_API_KEY=… memci -membrowse-upload DIR`
-sends a directory's bodies as they are. Inside GitHub Actions memci uploads only
+have. Outside GitHub Actions, `MEMBROWSE_API_KEY=… memci -publish memci.json`
+uploads a run as it was measured. Inside GitHub Actions memci uploads only
 from a `workflow_run` job, so a measuring job cannot be made to send the key
 along with what it measured.

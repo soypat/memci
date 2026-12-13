@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"io"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -98,24 +99,40 @@ func median(samples []float64) (value float64, ok bool) {
 	return (s[n/2-1] + s[n/2]) / 2, true
 }
 
-// benchRows compares two benchmark logs and returns one set of rows per metric.
-// Each metric gets its own table because they answer different questions: an
-// allocs/op change is a structural change to the code, while a B/op change is
-// often just a differently sized buffer.
-func benchRows(base, head map[key]*Metrics) (bytesRows, allocRows []Row) {
-	pick := func(ms map[key]*Metrics, get func(*Metrics) []float64) map[key]float64 {
-		out := make(map[key]float64, len(ms))
-		for k, m := range ms {
-			if v, ok := median(get(m)); ok {
-				out[k] = v
-			}
-		}
-		return out
+// benchResults pairs the benchmarks of two logs by package and name, with the
+// median of each metric's samples, sorted by package and name.
+func benchResults(base, head map[key]*Metrics) []BenchResult {
+	keys := make([]key, 0, len(head)+len(base))
+	for k := range head {
+		keys = append(keys, k)
 	}
-	bytesOf := func(m *Metrics) []float64 { return m.BytesPerOp }
-	allocsOf := func(m *Metrics) []float64 { return m.AllocsPerOp }
-
-	bytesRows = join("B/op", pick(base, bytesOf), pick(head, bytesOf))
-	allocRows = join("allocs/op", pick(base, allocsOf), pick(head, allocsOf))
-	return bytesRows, allocRows
+	for k := range base {
+		if head[k] == nil {
+			keys = append(keys, k)
+		}
+	}
+	slices.SortFunc(keys, func(a, b key) int {
+		if c := strings.Compare(a.group, b.group); c != 0 {
+			return c
+		}
+		return strings.Compare(a.name, b.name)
+	})
+	medianOf := func(samples []float64) *float64 {
+		if v, ok := median(samples); ok {
+			return &v
+		}
+		return nil
+	}
+	out := make([]BenchResult, len(keys))
+	for i, k := range keys {
+		r := &out[i]
+		r.Package, r.Name = k.group, k.name
+		if m := base[k]; m != nil {
+			r.BytesBase, r.AllocsBase = medianOf(m.BytesPerOp), medianOf(m.AllocsPerOp)
+		}
+		if m := head[k]; m != nil {
+			r.BytesHead, r.AllocsHead = medianOf(m.BytesPerOp), medianOf(m.AllocsPerOp)
+		}
+	}
+	return out
 }

@@ -32,26 +32,39 @@ const (
 	numSections
 )
 
+// Symbol types, as ELF numbers them.
+const (
+	sttNoType = 0
+	sttObject = 1
+	sttFunc   = 2
+)
+
 // elfSymbol is a symbol table entry appendELF writes.
 type elfSymbol struct {
 	name       string
 	value      uint32
 	size       uint32
 	global     bool
-	fn         bool
+	typ        byte
 	section    uint16
 	addr       uint64 // Where the symbol's first byte is: value with the Thumb bit clear.
 	sectionStr string
+	skipped    bool // Not one a report lists.
 }
 
 // symbols are written in this order, locals first as ELF requires.
 var symbols = [...]elfSymbol{
-	{name: "buf", value: bssAddr, size: bssSize, section: secBSS, addr: bssAddr, sectionStr: ".bss"},
-	{name: "reset_handler", value: entry, size: 0x10, global: true, fn: true, section: secText, addr: textAddr, sectionStr: ".text"},
-	{name: "counter", value: dataAddr, size: 4, global: true, section: secData, addr: dataAddr, sectionStr: ".data"},
+	// An ARM mapping symbol: Thumb code starts here. A label, not a symbol
+	// of the program.
+	{name: "$t", value: textAddr, typ: sttNoType, section: secText, skipped: true},
+	{name: "buf", value: bssAddr, size: bssSize, typ: sttObject, section: secBSS, addr: bssAddr, sectionStr: ".bss"},
+	{name: "reset_handler", value: entry, size: 0x10, global: true, typ: sttFunc, section: secText, addr: textAddr, sectionStr: ".text"},
+	{name: "counter", value: dataAddr, size: 4, global: true, typ: sttObject, section: secData, addr: dataAddr, sectionStr: ".data"},
+	// A boundary a linker script defines.
+	{name: "_sbss", value: bssAddr, global: true, typ: sttNoType, section: secBSS, addr: bssAddr, sectionStr: ".bss"},
 }
 
-const firstGlobal = 1 // Index of the first global in symbols.
+const firstGlobal = 2 // Index of the first global in symbols.
 
 // appendELF appends a little-endian ELF32 executable for ARM to dst: two
 // PT_LOAD segments, .text, .data and .bss, and a symbol table naming symbols.
@@ -117,10 +130,7 @@ func appendELF(dst []byte) []byte {
 
 	dst = append(dst, make([]byte, 16)...) // Symbol 0 is null.
 	for i, s := range symbols {
-		info := byte(1) // STT_OBJECT
-		if s.fn {
-			info = 2 // STT_FUNC
-		}
+		info := s.typ
 		if s.global {
 			info |= 1 << 4 // STB_GLOBAL
 		}

@@ -4,13 +4,16 @@ description: Post a memci report to its pull request, and upload the run's MemBr
 # Runs from a workflow_run trigger in the base repo's context, where the token
 # can write and secrets are available, even when a fork's pull request started
 # the measuring run. So it never checks out or executes code from that run: what
-# the run uploaded is untrusted data.
-#   - The comment is checked to look like a memci report and to be small before
-#     it is posted. Pull requests from forks get it too.
-#   - MemBrowse reports are sent by memci built from this action's own source.
-#     Runs from forks are skipped here and refused by memci, and memci files
-#     each report under the commit, branch and pull request GitHub's event
-#     names, not the ones the report claims.
+# the run uploaded, memci.json, is untrusted data.
+#   - memci, built from this action's own source, reads memci.json, refusing a
+#     document it would not have written, and renders the comment from it,
+#     every name the change chose shown as text. Links to the MemBrowse reports
+#     it uploaded are added only if they lead to the portal.
+#   - The API key reaches memci only for runs from this repository, and memci
+#     refuses a run from a fork too. It files each report under the commit,
+#     branch and pull request GitHub's event names, not the ones memci.json
+#     claims.
+#   - Pull requests from forks get the comment, without an upload.
 
 inputs:
   run-id:
@@ -28,14 +31,31 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.1
+    - id: report
+      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.1
       with:
         name: memci-report
         path: ${{ runner.temp }}/memci
         run-id: ${{ inputs.run-id }}
         github-token: ${{ inputs.token }}
 
-    - if: github.event.workflow_run.event == 'pull_request'
+    # Uploads, when there is a key and the run is this repository's, then
+    # renders the comment linking the uploads. Expression string comparison
+    # ignores case, as GitHub's repository names do. A failed upload still
+    # leaves the comment to post.
+    - shell: bash
+      env:
+        MEMBROWSE_API_KEY: ${{ github.event.workflow_run.head_repository.full_name == github.repository && inputs.membrowse-api-key || '' }}
+      run: |
+        set -euo pipefail
+        # memci from this action's source, so the tool and the action version
+        # cannot drift apart, built without the key in its environment. The
+        # comment goes beside the artifact's directory, not in it, so the run
+        # being published cannot supply its own.
+        (cd "${GITHUB_ACTION_PATH}/.." && env -u MEMBROWSE_API_KEY go build -o "${RUNNER_TEMP}/memci-publish" .)
+        "${RUNNER_TEMP}/memci-publish" -publish "${RUNNER_TEMP}/memci/memci.json" -o "${RUNNER_TEMP}/memci-comment.md"
+
+    - if: ${{ !cancelled() && steps.report.outcome == 'success' && github.event.workflow_run.event == 'pull_request' }}
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
@@ -46,13 +66,14 @@ runs:
         HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
       run: |
         set -euo pipefail
-        report="${RUNNER_TEMP}/memci/memci-report.md"
-        marker="$(head -n1 "$report")"
+        body="${RUNNER_TEMP}/memci-comment.md"
+        [ -f "$body" ] || { echo "memci wrote no comment; see the failure above."; exit 0; }
+        marker="$(head -n1 "$body")"
 
-        # The artifact was produced by a job that ran PR code, so check it looks
-        # like a memci report and is small enough to be a comment before posting.
+        # memci rendered the comment and checked the marker; these checks
+        # stand guard should that ever change.
         case "$marker" in '<!--'*'-->') ;; *) echo "::error::not a memci report"; exit 1;; esac
-        [ "$(wc -c < "$report")" -le 65536 ] || { echo "::error::report too large to post"; exit 1; }
+        [ "$(wc -c < "$body")" -le 65536 ] || { echo "::error::report too large to post"; exit 1; }
 
         # workflow_run leaves pull_requests empty for forks, and commits/{sha}/pulls
         # cannot see a commit that lives only in the fork. Look the PR up by the
@@ -67,24 +88,9 @@ runs:
         id="$(gh api "repos/${REPO}/issues/${pr}/comments" --paginate \
           --jq ".[] | select(.body | startswith(\"${marker}\")) | .id" | head -n1)"
         if [ -n "$id" ]; then
-          jq -n --rawfile body "$report" '{body: $body}' |
+          jq -n --rawfile body "$body" '{body: $body}' |
             gh api --method PATCH "repos/${REPO}/issues/comments/${id}" --input -
         else
-          jq -n --rawfile body "$report" '{body: $body}' |
+          jq -n --rawfile body "$body" '{body: $body}' |
             gh api --method POST "repos/${REPO}/issues/${pr}/comments" --input -
         fi
-
-    # The key reaches only memci, which reads it from its environment. Expression
-    # string comparison ignores case, as GitHub's repository names do.
-    - if: inputs.membrowse-api-key != '' && github.event.workflow_run.head_repository.full_name == github.repository
-      shell: bash
-      env:
-        MEMBROWSE_API_KEY: ${{ inputs.membrowse-api-key }}
-      run: |
-        set -euo pipefail
-        dir="${RUNNER_TEMP}/memci/memci-membrowse"
-        [ -d "$dir" ] || { echo "No MemBrowse reports in this run; nothing to upload."; exit 0; }
-        # memci from this action's source, so the tool and the action version
-        # cannot drift apart, built without the key in its environment.
-        (cd "${GITHUB_ACTION_PATH}/.." && env -u MEMBROWSE_API_KEY go build -o "${RUNNER_TEMP}/memci-publish" .)
-        "${RUNNER_TEMP}/memci-publish" -membrowse-upload "$dir"

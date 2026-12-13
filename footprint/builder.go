@@ -1,6 +1,7 @@
-package membrowse
+package footprint
 
 import (
+	"bytes"
 	"io"
 	"slices"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 	"github.com/soypat/tinyboot/build/xelf"
 	"github.com/soypat/tinyboot/build/xld"
 	"github.com/soypat/tinyboot/build/xobj"
+	"github.com/soypat/tinyboot/build/xwasm"
 )
 
 // Builder analyzes binaries into an [Analysis]. Its decoders and scratch
@@ -23,9 +25,25 @@ type Builder struct {
 	// binary with compressed DWARF gets no source positions, and
 	// [Builder.LinesErr] reports [elfutil.ErrNoZlib].
 	Zlib *zlib.Reader
-	// SourceRoot is trimmed from the front of source paths, so a report names
-	// files relative to the repository rather than the machine that built it.
+	// SourceRoot is the repository the binary was built from. Source paths
+	// beneath it are named relative to it, "internal/jsonx/jsonx.go", so a
+	// report names a file the same on every machine that builds it.
 	SourceRoot string
+	// GoRoots are Go installations, such as GOROOT and TinyGo's TINYGOROOT.
+	// Source paths beneath their src directories are named by import path,
+	// "encoding/json/encode.go", as Go's -trimpath names them, and others
+	// beneath them relative to them, "lib/picolibc/newlib/libc/string/memcpy.c",
+	// as for the C libraries TinyGo builds. So are those
+	// beneath the copy of GOROOT TinyGo assembles in its cache, whose name
+	// changes with every release.
+	GoRoots []string
+	// ModCache is GOMODCACHE. Source paths beneath it are named by module
+	// path without the module's version,
+	// "github.com/soypat/tinyboot/build/xelf/file.go", so that upgrading a
+	// dependency changes the files it changes rather than renaming them all.
+	// A relative path naming a version, as -trimpath writes them, loses it
+	// too. Where roots nest, the deepest holding a path names it.
+	ModCache string
 	// NoLines skips source attribution.
 	NoLines bool
 
@@ -35,17 +53,9 @@ type Builder struct {
 	unit     xdwarf.LineUnit
 	aux      []byte
 	secmap   []int32   // Binary section index -> Analysis.Sections index, or -1.
-	spans    []symSpan // Symbols in line-table space, sorted by start.
-	maxEnd   []uint64  // Running maximum of spans[:i+1].end.
 	files    []fileRef // Current unit's file index - FileBase -> arena name.
+	scratch  []byte    // A WebAssembly section's contents, read to classify the module.
 	linesErr error
-}
-
-// symSpan is a symbol's extent in the address space of the line table.
-type symSpan struct {
-	start, end uint64
-	sym        int32
-	at         uint64 // Start of the line range that gave sym its position.
 }
 
 type fileRef struct {
@@ -54,7 +64,7 @@ type fileRef struct {
 }
 
 // Analyze resets dst and fills it with the footprint of the binary in bin, an
-// ELF binary or a WebAssembly module.
+// ELF binary or a WebAssembly module size bytes long.
 //
 // Regions come from layout, a linker script on which [xld.Script.Resolve] has
 // succeeded. A loaded section none of them holds -- or every section, when
@@ -65,13 +75,18 @@ type fileRef struct {
 //
 // Source attribution failing is not an error: the analysis is complete but for
 // source positions, and [Builder.LinesErr] says why.
-func (b *Builder) Analyze(dst *Analysis, bin io.ReaderAt, layout *xld.Script) error {
+func (b *Builder) Analyze(dst *Analysis, bin io.ReaderAt, size int64, layout *xld.Script) error {
 	dst.Reset()
 	b.linesErr = nil
 	if err := b.obj.Read(bin); err != nil {
 		return err
 	}
 	dst.Format = b.obj.Format()
+	dst.FileSize = size
+	dst.HeaderBytes = b.obj.HeaderBytes()
+	if w, ok := b.obj.Wasm(); ok {
+		dst.GcWasm = b.isGcWasm(w)
+	}
 	elf, isELF := b.obj.ELF()
 	if isELF {
 		hdr := elf.Header()
@@ -94,7 +109,7 @@ func (b *Builder) Analyze(dst *Analysis, bin io.ReaderAt, layout *xld.Script) er
 	if err := b.addSections(dst); err != nil {
 		return err
 	}
-	if len(dst.Sections) == 0 {
+	if !slices.ContainsFunc(dst.Sections, func(s Section) bool { return s.Resident }) {
 		return ErrNoLoadedSections
 	}
 	if isELF {
@@ -106,7 +121,7 @@ func (b *Builder) Analyze(dst *Analysis, bin io.ReaderAt, layout *xld.Script) er
 		return err
 	}
 	if !b.NoLines {
-		b.linesErr = b.attributeLines(dst)
+		b.linesErr = b.readLines(dst)
 	}
 	return nil
 }
@@ -121,8 +136,9 @@ func (b *Builder) LinesErr() error { return b.linesErr }
 // [Analysis] leaves out.
 func (b *Builder) File() *xobj.File { return &b.obj }
 
-// addSections appends the sections that occupy memory: the loaded sections of
-// an ELF binary, the code and data of a WebAssembly module.
+// addSections appends the binary's sections, marking those that occupy
+// memory: the loaded sections of an ELF binary, the code and data of a
+// WebAssembly module.
 func (b *Builder) addSections(dst *Analysis) error {
 	isWasm := b.obj.Format() == xobj.FormatWasm
 	b.secmap = resize(b.secmap, b.obj.NumSections())
@@ -131,8 +147,7 @@ func (b *Builder) addSections(dst *Analysis) error {
 	}
 	var err error
 	for sec := range b.obj.Sections {
-		keep := sec.Loaded || isWasm && (sec.Class == xobj.ClassCode || sec.Class == xobj.ClassData)
-		if !keep || sec.Index < 0 || sec.Index >= len(b.secmap) {
+		if sec.Index < 0 || sec.Index >= len(b.secmap) {
 			continue
 		}
 		var name Str
@@ -141,7 +156,12 @@ func (b *Builder) addSections(dst *Analysis) error {
 			break
 		}
 		b.secmap[sec.Index] = int32(len(dst.Sections))
-		dst.Sections = append(dst.Sections, Section{Section: sec, Name: name, Region: -1, LoadRegion: -1})
+		dst.Sections = append(dst.Sections, Section{
+			Section:  sec,
+			Name:     name,
+			Resident: sec.Loaded || isWasm && (sec.Class == xobj.ClassCode || sec.Class == xobj.ClassData),
+			Region:   -1, LoadRegion: -1,
+		})
 	}
 	if err == nil {
 		err = b.obj.Err()
@@ -192,6 +212,9 @@ func (b *Builder) place(dst *Analysis) {
 	declared := len(dst.Regions)
 	for i := range dst.Sections {
 		s := &dst.Sections[i]
+		if !s.Resident {
+			continue
+		}
 		s.Region = smallestRegion(dst.Regions, s.Addr)
 		if s.Region < 0 {
 			s.Region = b.inferRegion(dst, s.Addr)
@@ -276,6 +299,9 @@ func (b *Builder) nameInferred(dst *Analysis, first int) {
 func (b *Builder) placeWasm(dst *Analysis) {
 	for i := range dst.Sections {
 		s := &dst.Sections[i]
+		if !s.Resident {
+			continue
+		}
 		attr := xld.AttrR | xld.AttrX
 		if s.Class == xobj.ClassData {
 			attr = xld.AttrR | xld.AttrW
@@ -290,8 +316,7 @@ func (b *Builder) placeWasm(dst *Analysis) {
 	}
 }
 
-// addSymbols appends the binary's functions and data objects that lie in a
-// section of dst.
+// addSymbols appends the binary's symbols that lie in a section of dst.
 func (b *Builder) addSymbols(dst *Analysis) error {
 	var err error
 	for sym := range b.obj.Symbols {
@@ -327,4 +352,19 @@ func (b *Builder) addSymbols(dst *Analysis) error {
 		err = b.obj.Err()
 	}
 	return err
+}
+
+// isGcWasm reports whether w was built by Go's gc toolchain rather than
+// TinyGo. The gc linker writes a go:buildid section when it has a build ID,
+// and names itself in the producers section.
+func (b *Builder) isGcWasm(w *xwasm.File) bool {
+	if _, err := w.SectionByName("go:buildid"); err == nil {
+		return true
+	}
+	s, err := w.SectionByName("producers")
+	if err != nil || s.Size() > 4096 {
+		return false
+	}
+	b.scratch, err = s.AppendData(b.scratch[:0])
+	return err == nil && bytes.Contains(b.scratch, []byte("Go cmd/compile"))
 }

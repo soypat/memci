@@ -165,96 +165,10 @@ func TestElfPath(t *testing.T) {
 	if got := abs.elfPath("/checkout"); got != "/tmp/out.elf" {
 		t.Errorf("absolute elf resolved to %q", got)
 	}
-	// bindiff runs in the checkout, not where memci was invoked, so a path
-	// relative to memci's own directory would not resolve for it.
+	// The build runs in the checkout, not where memci was invoked, so a path
+	// relative to memci's own directory would not name its binary.
 	if got := rel.elfPath("testdata"); !filepath.IsAbs(got) {
 		t.Errorf("elfPath returned the relative %q", got)
-	}
-}
-
-func TestBindiffArgv(t *testing.T) {
-	cfg := config{bindiff: "go run ./cmd/bindiff", kind: "package"}
-	got := strings.Join(bindiffArgv(cfg, target{}, "old", "new"), " ")
-	want := "go run ./cmd/bindiff -json -kind=package diff old new"
-	if got != want {
-		t.Errorf("got  %q\nwant %q", got, want)
-	}
-	// mem is the difference between measuring what ships as a file and what has
-	// to fit on a device.
-	got = strings.Join(bindiffArgv(cfg, target{Mem: true}, "old", "new"), " ")
-	if !strings.Contains(got, " -mem ") {
-		t.Errorf("a mem target did not ask bindiff for the image: %q", got)
-	}
-}
-
-func TestCommandNote(t *testing.T) {
-	// The report quotes the command rather than reconstructing its flags, so
-	// tags, -opt and -ldflags all come along without plumbing each one.
-	got := commandNote(target{Build: "tinygo build  -o fw.elf   -target=pico -panic=trap ./cmd/fw"})
-	want := "`tinygo build -o fw.elf -target=pico -panic=trap ./cmd/fw`"
-	if got != want {
-		t.Errorf("got  %s\nwant %s", got, want)
-	}
-}
-
-func TestTotalsTable(t *testing.T) {
-	rows := []Row{
-		{Name: "host", Unit: "bytes", Base: 100, Head: 150, baseOK: true, headOK: true},
-		{Name: "fw", Unit: "bytes", Flags: "`-mem`", Base: 100, Head: 90, baseOK: true, headOK: true},
-	}
-	targets := []target{{Name: "host"}, {Name: "fw", Mem: true}}
-
-	// One target's total is already in the headline, so the table would only
-	// repeat it.
-	if _, ok := totalsTable(rows[:1], targets[:1]); ok {
-		t.Error("a single target produced a totals table")
-	}
-
-	tbl, ok := totalsTable(rows, targets)
-	if !ok {
-		t.Fatal("two targets produced no totals table")
-	}
-	if tbl.rows[0].Name != "host" {
-		t.Errorf("rows not ordered by magnitude: %+v", tbl.rows)
-	}
-	if tbl.flags == "" || !strings.Contains(tbl.footer, "`-mem`") {
-		t.Errorf("the table does not say the two rows count different things: flags %q, footer %q", tbl.flags, tbl.footer)
-	}
-	var b strings.Builder
-	tbl.render(&b)
-	got := b.String()
-	for _, want := range []string{"| target | flags |", "| host |  |", "| fw | `-mem` |"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("missing %q in:\n%s", want, got)
-		}
-	}
-	// The table comes first; the explanation of its flags follows it.
-	if strings.Index(got, "| target |") > strings.Index(got, "loadable image") {
-		t.Errorf("the flags footnote is above the table:\n%s", got)
-	}
-	assertRectangular(t, got)
-}
-
-func TestTotalsTableDropsUnchangedTargets(t *testing.T) {
-	rows := []Row{
-		{Name: "host", Unit: "bytes", Base: 100, Head: 100, baseOK: true, headOK: true},
-		{Name: "fw", Unit: "bytes", Base: 100, Head: 100, baseOK: true, headOK: true},
-	}
-	targets := []target{{Name: "host"}, {Name: "fw"}}
-	if _, ok := totalsTable(rows, targets); ok {
-		t.Error("targets that did not move produced a totals table")
-	}
-}
-
-func TestTotalsTableWithoutFlags(t *testing.T) {
-	// With no flags in play there is nothing to put in the column or explain.
-	rows := []Row{
-		{Name: "a", Unit: "bytes", Base: 100, Head: 150, baseOK: true, headOK: true},
-		{Name: "b", Unit: "bytes", Base: 100, Head: 90, baseOK: true, headOK: true},
-	}
-	tbl, _ := totalsTable(rows, []target{{Name: "a"}, {Name: "b"}})
-	if tbl.flags != "" || tbl.footer != "" {
-		t.Errorf("targets without flags produced a flags column or footer: %q, %q", tbl.flags, tbl.footer)
 	}
 }
 
@@ -264,16 +178,5 @@ func TestShellQuote(t *testing.T) {
 	}
 	if got := shellQuote("it's"); got != `'it'\''s'` {
 		t.Errorf("got %s", got)
-	}
-}
-
-func TestQuantity(t *testing.T) {
-	// A firmware repo often has one command and one benchmark, and "1 binaries"
-	// in a PR comment reads like a bug.
-	if got := quantity(1, "binary", "binaries"); got != "1 binary" {
-		t.Errorf("got %q", got)
-	}
-	if got := quantity(3, "binary", "binaries"); got != "3 binaries" {
-		t.Errorf("got %q", got)
 	}
 }

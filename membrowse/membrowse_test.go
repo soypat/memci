@@ -2,564 +2,26 @@ package membrowse
 
 import (
 	"bytes"
-	"debug/dwarf"
 	"debug/elf"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"math"
-	"os"
-	"os/exec"
-	"path"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
+	"github.com/soypat/memci/footprint"
+	"github.com/soypat/memci/internal/elftest"
 	"github.com/soypat/tinyboot/build"
 	"github.com/soypat/tinyboot/build/xld"
-	"github.com/soypat/tinyboot/build/xobj"
 )
 
-// The binaries analyzed here are tinyboot's own test data, which its module
-// ships; they are read from wherever the go command finds the module.
-const (
-	// blinkyELF is TinyGo's blinky for the nRF52832, linked with
-	// targets/nrf52.ld: ARM Thumb code with DWARF 4 line tables, and a .data
-	// section loaded from flash.
-	blinkyELF = "testdata/pca10040-blinky.elf"
-	tinyWasm  = "testdata/tiny.wasm"
-	relocObj  = "testdata/gz-reloc.o" // A relocatable object: no segments.
-)
-
-// nrf52Script is the memory map of TinyGo's targets/nrf52.ld, which blinkyELF
-// was linked with. The script's SECTIONS come from an INCLUDE that declares no
-// region, so the map is all an analysis reads from it.
-const nrf52Script = `
-MEMORY
-{
-    FLASH_TEXT (rw) : ORIGIN = 0x00000000, LENGTH = 512K /* .text */
-    RAM (xrw)       : ORIGIN = 0x20000000, LENGTH = 64K
-}
-
-_stack_size = 2K;
-`
-
-var tinybootDir = sync.OnceValues(func() (string, error) {
-	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/soypat/tinyboot").Output()
-	if ee, ok := err.(*exec.ExitError); ok {
-		err = fmt.Errorf("%w: %s", err, ee.Stderr)
-	}
-	return strings.TrimSpace(string(out)), err
-})
-
-// tinyboot returns the contents of the file at rel in the tinyboot module.
-func tinyboot(t testing.TB, rel string) []byte {
+func analyze(t testing.TB, b *footprint.Builder, dst *footprint.Analysis, bin []byte, layout *xld.Script) {
 	t.Helper()
-	dir, err := tinybootDir()
-	if err != nil {
-		t.Fatal("locating tinyboot module:", err)
-	}
-	data, err := os.ReadFile(filepath.Join(dir, rel))
-	if err != nil {
+	if err := b.Analyze(dst, bytes.NewReader(bin), int64(len(bin)), layout); err != nil {
 		t.Fatal(err)
-	}
-	return data
-}
-
-// parseScript resets sc to the linker script src, with defsyms given as
-// --defsym arguments.
-func parseScript(t testing.TB, sc *xld.Script, src string, defsyms ...string) {
-	t.Helper()
-	sc.Reset(nil)
-	for _, d := range defsyms {
-		if err := sc.Defsym(d); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := sc.Parse(strings.NewReader(src)); err != nil {
-		t.Fatal(err)
-	}
-	if err := sc.Resolve(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func analyze(t testing.TB, b *Builder, dst *Analysis, bin []byte, layout *xld.Script) {
-	t.Helper()
-	if err := b.Analyze(dst, bytes.NewReader(bin), layout); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// analyzeBlinky analyzes blinkyELF with its memory map.
-func analyzeBlinky(t testing.TB, b *Builder, dst *Analysis) {
-	t.Helper()
-	var sc xld.Script
-	parseScript(t, &sc, nrf52Script)
-	analyze(t, b, dst, tinyboot(t, blinkyELF), &sc)
-	if err := b.LinesErr(); err != nil {
-		t.Fatal("lines:", err)
-	}
-}
-
-// oracle is the standard library's account of an ELF binary, which analyses
-// are checked against.
-type oracle struct {
-	f    *elf.File
-	secs []oSection // Sections occupying memory (SHF_ALLOC), in section order.
-	syms []oSymbol  // FUNC and OBJECT symbols of secs, in symbol table order.
-}
-
-type oSection struct {
-	name     string
-	addr     uint64
-	memSize  uint64 // sh_size.
-	fileSize uint64 // Bytes in the file: 0 for NOBITS.
-	lma      uint64
-	kind     string
-}
-
-type oSymbol struct {
-	name       string
-	addr, size uint64
-	fn         bool
-	bind       elf.SymBind
-	sec        string
-}
-
-func newOracle(t testing.TB, bin []byte) *oracle {
-	t.Helper()
-	f, err := elf.NewFile(bytes.NewReader(bin))
-	if err != nil {
-		t.Fatal(err)
-	}
-	o := &oracle{f: f}
-	for _, s := range f.Sections {
-		if s.Type == elf.SHT_NULL || s.Flags&elf.SHF_ALLOC == 0 {
-			continue
-		}
-		sec := oSection{name: s.Name, addr: s.Addr, memSize: s.Size, fileSize: s.Size, lma: s.Addr, kind: "rodata"}
-		switch {
-		case s.Type == elf.SHT_NOBITS:
-			sec.fileSize, sec.kind = 0, "data"
-		case s.Flags&elf.SHF_EXECINSTR != 0:
-			sec.kind = "code"
-		case s.Flags&elf.SHF_WRITE != 0:
-			sec.kind = "data"
-		}
-		if sec.fileSize > 0 {
-			// A loader copies the section's bytes from the physical address of
-			// the one PT_LOAD holding it.
-			var holding []*elf.Prog
-			for _, p := range f.Progs {
-				if p.Type == elf.PT_LOAD && s.Addr >= p.Vaddr && s.Addr-p.Vaddr < p.Memsz {
-					holding = append(holding, p)
-				}
-			}
-			if len(holding) == 1 {
-				sec.lma = holding[0].Paddr + s.Addr - holding[0].Vaddr
-			}
-		}
-		o.secs = append(o.secs, sec)
-	}
-	syms, err := f.Symbols()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, s := range syms {
-		typ := elf.ST_TYPE(s.Info)
-		if typ != elf.STT_FUNC && typ != elf.STT_OBJECT ||
-			s.Section <= elf.SHN_UNDEF || s.Section >= elf.SHN_LORESERVE || int(s.Section) >= len(f.Sections) {
-			continue
-		}
-		sec := f.Sections[s.Section]
-		if sec.Flags&elf.SHF_ALLOC == 0 {
-			continue
-		}
-		addr := s.Value
-		if f.Machine == elf.EM_ARM && typ == elf.STT_FUNC {
-			addr &^= 1 // Bit 0 marks a Thumb function.
-		}
-		o.syms = append(o.syms, oSymbol{name: s.Name, addr: addr, size: s.Size,
-			fn: typ == elf.STT_FUNC, bind: elf.ST_BIND(s.Info), sec: sec.Name})
-	}
-	return o
-}
-
-// lineRange is a run of addresses the line table gives one source position.
-type lineRange struct {
-	start, end uint64
-	file       string // Absolute: debug/dwarf joins a relative name onto compDir.
-	line       int
-	compDir    string
-}
-
-// is reports whether a symbol's source position is r's. Before DWARF 5 the
-// analysis leaves a name relative to the unit's build directory, compDir, as
-// the line table has it.
-func (r *lineRange) is(file string, line uint32) bool {
-	if !path.IsAbs(file) {
-		file = path.Join(r.compDir, file)
-	}
-	return file == path.Clean(r.file) && int(line) == r.line
-}
-
-// lineRanges turns every compile unit's line table rows into ranges: a row
-// holds until the next row of its sequence.
-func (o *oracle) lineRanges(t testing.TB) []lineRange {
-	t.Helper()
-	d, err := o.f.DWARF()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var ranges []lineRange
-	r := d.Reader()
-	for {
-		cu, err := r.Next()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if cu == nil {
-			return ranges
-		}
-		r.SkipChildren()
-		compDir, _ := cu.Val(dwarf.AttrCompDir).(string)
-		lr, err := d.LineReader(cu)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if lr == nil {
-			continue
-		}
-		var e, prev dwarf.LineEntry
-		inSeq := false
-		for {
-			if err := lr.Next(&e); err == io.EOF {
-				break
-			} else if err != nil {
-				t.Fatal(err)
-			}
-			if inSeq && e.Address > prev.Address && prev.Line != 0 && prev.File != nil {
-				ranges = append(ranges, lineRange{prev.Address, e.Address, prev.File.Name, prev.Line, compDir})
-			}
-			prev, inSeq = e, !e.EndSequence
-		}
-	}
-}
-
-// firstPosition returns the position of the lowest range overlapping
-// [start, end) and how many distinct positions start there: 0 when no range
-// overlaps it.
-func firstPosition(ranges []lineRange, start, end uint64) (first lineRange, n int) {
-	for _, r := range ranges {
-		switch {
-		case r.end <= start || r.start >= end:
-		case n == 0 || r.start < first.start:
-			first, n = r, 1
-		case r.start == first.start && (r.file != first.file || r.line != first.line):
-			n++
-		}
-	}
-	return first, n
-}
-
-// holding returns the smallest region of sc holding addr, or -1.
-func holding(sc *xld.Script, addr uint64) int32 {
-	best := int32(-1)
-	for i := range sc.NumRegions() {
-		r := sc.Region(i)
-		if r.Contains(addr) && (best < 0 || r.Length < sc.Region(int(best)).Length) {
-			best = int32(i)
-		}
-	}
-	return best
-}
-
-func TestAnalyzeELF(t *testing.T) {
-	bin := tinyboot(t, blinkyELF)
-	o := newOracle(t, bin)
-	var sc xld.Script
-	parseScript(t, &sc, nrf52Script)
-	var b Builder
-	var a Analysis
-	analyze(t, &b, &a, bin, &sc)
-
-	if a.Format != xobj.FormatELF || a.Entry != o.f.Entry ||
-		elf.Machine(a.Machine) != o.f.Machine || elf.Type(a.FileType) != o.f.Type {
-		t.Errorf("format %v entry %#x machine %v type %v; debug/elf: entry %#x %v %v",
-			a.Format, a.Entry, a.Machine, a.FileType, o.f.Entry, o.f.Machine, o.f.Type)
-	}
-	if len(a.Regions) != sc.NumRegions() {
-		t.Fatalf("%d regions, script declares %d", len(a.Regions), sc.NumRegions())
-	}
-	for i := range a.Regions {
-		r := &a.Regions[i]
-		if r.Inferred || r.Region != sc.Region(i) || !bytes.Equal(a.Bytes(r.Name), sc.RegionName(i)) {
-			t.Errorf("region %d: %q %+v inferred %v, script declares %q %+v",
-				i, a.Bytes(r.Name), r.Region, r.Inferred, sc.RegionName(i), sc.Region(i))
-		}
-	}
-
-	// Each section lies in the region holding its address, and a section
-	// loaded from elsewhere also in the region holding its load image.
-	if len(a.Sections) != len(o.secs) {
-		t.Fatalf("%d sections, debug/elf has %d occupying memory", len(a.Sections), len(o.secs))
-	}
-	used := make([]uint64, len(a.Regions))
-	copied := 0
-	for i, want := range o.secs {
-		s := &a.Sections[i]
-		region, load := holding(&sc, want.addr), int32(-1)
-		if want.fileSize > 0 && want.lma != want.addr {
-			load = holding(&sc, want.lma)
-			copied++
-		}
-		if name := string(a.Bytes(s.Name)); name != want.name || s.Addr != want.addr || s.MemSize != want.memSize ||
-			s.Size != want.fileSize || s.LMA != want.lma || s.Kind() != want.kind || s.Region != region || s.LoadRegion != load {
-			t.Errorf("section %d: %s %s at %#x size %d/%d LMA %#x region %d/%d;\nwant %s %s at %#x size %d/%d LMA %#x region %d/%d",
-				i, name, s.Kind(), s.Addr, s.MemSize, s.Size, s.LMA, s.Region, s.LoadRegion,
-				want.name, want.kind, want.addr, want.memSize, want.fileSize, want.lma, region, load)
-		}
-		if region >= 0 {
-			used[region] += want.memSize
-		}
-		if load >= 0 {
-			used[load] += want.fileSize
-		}
-	}
-	if copied == 0 {
-		t.Error("no section loaded from another address: the binary no longer tests load images")
-	}
-	for i := range a.Regions {
-		r := &a.Regions[i]
-		if r.Used != used[i] || r.Free() != int64(r.Length)-int64(used[i]) ||
-			math.Abs(r.Utilization()-float64(used[i])/float64(r.Length)*100) > 1e-9 {
-			t.Errorf("%s: used %d free %d utilization %v, want used %d of %d",
-				a.Bytes(r.Name), r.Used, r.Free(), r.Utilization(), used[i], r.Length)
-		}
-	}
-
-	if len(a.Symbols) != len(o.syms) {
-		t.Fatalf("%d symbols, debug/elf has %d", len(a.Symbols), len(o.syms))
-	}
-	for i, want := range o.syms {
-		s := &a.Symbols[i]
-		name, sec := string(a.Bytes(s.Name)), string(a.Bytes(a.Sections[s.Sec].Name))
-		if name != want.name || s.Addr != want.addr || s.Size != want.size || s.Func != want.fn ||
-			elf.SymBind(s.Bind) != want.bind || sec != want.sec {
-			t.Errorf("symbol %d: %s at %#x size %d func %v %v in %s;\nwant %s at %#x size %d func %v %v in %s",
-				i, name, s.Addr, s.Size, s.Func, elf.SymBind(s.Bind), sec,
-				want.name, want.addr, want.size, want.fn, want.bind, want.sec)
-		}
-	}
-
-	if len(a.Progs) != len(o.f.Progs) {
-		t.Fatalf("%d program headers, debug/elf has %d", len(a.Progs), len(o.f.Progs))
-	}
-	for i, want := range o.f.Progs {
-		p := &a.Progs[i]
-		if elf.ProgType(p.Type) != want.Type || elf.ProgFlag(p.Flags) != want.Flags || p.Off != want.Off ||
-			p.Vaddr != want.Vaddr || p.Paddr != want.Paddr || p.SizeOnFile != want.Filesz ||
-			p.Memsz != want.Memsz || p.Align != want.Align {
-			t.Errorf("program header %d: %+v, want %+v", i, *p, want.ProgHeader)
-		}
-	}
-}
-
-// TestSourceLines checks each symbol gets the position of the first line
-// table range overlapping it, as debug/dwarf reads the table.
-func TestSourceLines(t *testing.T) {
-	bin := tinyboot(t, blinkyELF)
-	ranges := newOracle(t, bin).lineRanges(t)
-	var b Builder
-	var a Analysis
-	analyze(t, &b, &a, bin, nil)
-	if err := b.LinesErr(); err != nil {
-		t.Fatal(err)
-	}
-	var exact, relative, none, ambiguous int
-	for i := range a.Symbols {
-		s := &a.Symbols[i]
-		file := string(a.Bytes(s.File))
-		want, n := firstPosition(ranges, s.Addr, s.Addr+max(s.Size, 1))
-		switch {
-		case n == 0:
-			if file != "" || s.Line != 0 {
-				t.Errorf("%s: %s:%d, no line range overlaps it", a.Bytes(s.Name), file, s.Line)
-			}
-			none++
-		case n > 1:
-			ambiguous++ // Ranges at one address disagree: either is right.
-			if file == "" {
-				t.Errorf("%s: no source file", a.Bytes(s.Name))
-			}
-		default:
-			if !want.is(file, s.Line) {
-				t.Errorf("%s: %s:%d, want %s:%d", a.Bytes(s.Name), file, s.Line, want.file, want.line)
-			}
-			exact++
-			if !path.IsAbs(file) {
-				relative++
-			}
-		}
-	}
-	if exact == 0 || relative == 0 || relative == exact {
-		t.Errorf("%d symbols attributed, %d to relative names: the binary no longer tests both", exact, relative)
-	}
-	t.Logf("%d symbols: %d attributed (%d relative), %d ambiguous, %d outside the line table",
-		len(a.Symbols), exact, relative, ambiguous, none)
-}
-
-func TestInferredRegions(t *testing.T) {
-	bin := tinyboot(t, blinkyELF)
-	o := newOracle(t, bin)
-	var b Builder
-	var a Analysis
-	analyze(t, &b, &a, bin, nil)
-
-	// Each region is a PT_LOAD segment holding a section, named for whether
-	// it is writable, and by address when there are several of its kind.
-	var flash, ram int
-	writable := make([]bool, len(a.Regions))
-	for i := range a.Regions {
-		r := &a.Regions[i]
-		var seg *elf.Prog
-		for _, p := range o.f.Progs {
-			if p.Type == elf.PT_LOAD && p.Vaddr == r.Origin && p.Memsz == r.Length {
-				seg = p
-			}
-		}
-		if !r.Inferred || seg == nil {
-			t.Fatalf("region %d at %#x size %d: inferred %v, PT_LOAD %v", i, r.Origin, r.Length, r.Inferred, seg)
-		}
-		writable[i] = seg.Flags&elf.PF_W != 0
-		if writable[i] != (r.Attr&xld.AttrW != 0) || (seg.Flags&elf.PF_X != 0) != (r.Attr&xld.AttrX != 0) {
-			t.Errorf("region %d attributes %v, segment flags %v", i, r.Attr, seg.Flags)
-		}
-		if writable[i] {
-			ram++
-		} else {
-			flash++
-		}
-	}
-	if flash == 0 || ram < 2 {
-		t.Fatalf("%d flash and %d RAM regions: the binary no longer tests naming", flash, ram)
-	}
-	for i := range a.Regions {
-		r := &a.Regions[i]
-		want := "Flash (inferred)"
-		if writable[i] {
-			want = "RAM (inferred)"
-		}
-		if writable[i] && ram > 1 || !writable[i] && flash > 1 {
-			want += fmt.Sprintf(" @%#x", r.Origin)
-		}
-		if got := string(a.Bytes(r.Name)); got != want {
-			t.Errorf("region %d named %q, want %q", i, got, want)
-		}
-	}
-
-	used := make([]uint64, len(a.Regions))
-	holds := make([]int, len(a.Regions))
-	for i := range a.Sections {
-		s := &a.Sections[i]
-		if s.Region < 0 || !a.Regions[s.Region].Contains(s.Addr) {
-			t.Fatalf("%s at %#x in region %d", a.Bytes(s.Name), s.Addr, s.Region)
-		}
-		used[s.Region] += s.MemSize
-		holds[s.Region]++
-		if s.LoadRegion >= 0 {
-			if !a.Regions[s.LoadRegion].Contains(s.LMA) {
-				t.Errorf("%s loaded from %#x in region %d", a.Bytes(s.Name), s.LMA, s.LoadRegion)
-			}
-			used[s.LoadRegion] += s.Size
-		}
-	}
-	for i := range a.Regions {
-		if holds[i] == 0 || a.Regions[i].Used != used[i] {
-			t.Errorf("region %d: %d sections, used %d, want %d", i, holds[i], a.Regions[i].Used, used[i])
-		}
-	}
-}
-
-func TestAnalyzeWasm(t *testing.T) {
-	var b Builder
-	var a Analysis
-	analyze(t, &b, &a, tinyboot(t, tinyWasm), nil)
-	if a.Format != xobj.FormatWasm || len(a.Progs) != 0 {
-		t.Errorf("format %v, %d program headers", a.Format, len(a.Progs))
-	}
-	if len(a.Regions) != len(a.Sections) || len(a.Sections) == 0 {
-		t.Fatalf("%d regions for %d sections", len(a.Regions), len(a.Sections))
-	}
-	for i := range a.Sections {
-		s, r := &a.Sections[i], &a.Regions[i]
-		if s.Region != int32(i) || r.Used != s.Size || r.Length != s.Size || !bytes.Equal(a.Bytes(r.Name), a.Bytes(s.Name)) {
-			t.Errorf("section %s: region %d %q used %d length %d", a.Bytes(s.Name), s.Region, a.Bytes(r.Name), r.Used, r.Length)
-		}
-	}
-	if len(a.Symbols) == 0 {
-		t.Fatal("no symbols")
-	}
-	for i := range a.Symbols {
-		if a.Symbols[i].Name.Len() == 0 {
-			t.Errorf("symbol %d unnamed", i)
-		}
-	}
-	body := (&Report{Meta: testMeta(), Analysis: &a}).AppendJSON(nil)
-	if !json.Valid(body) {
-		t.Fatalf("invalid JSON:\n%s", body)
-	}
-	t.Logf("%d sections, %d symbols, lines: %v", len(a.Sections), len(a.Symbols), b.LinesErr())
-}
-
-func TestEqual(t *testing.T) {
-	var b Builder
-	var x, y, z Analysis
-	analyzeBlinky(t, &b, &x)
-	analyzeBlinky(t, &b, &y)
-	if !x.Equal(&y) || !y.Equal(&x) {
-		t.Error("same binary not equal")
-	}
-	analyze(t, &b, &z, tinyboot(t, blinkyELF), nil)
-	if x.Equal(&z) {
-		t.Error("equal with different regions")
-	}
-	y.Symbols[len(y.Symbols)/2].Size++
-	if x.Equal(&y) {
-		t.Error("equal with a symbol resized")
-	}
-	analyze(t, &b, &z, tinyboot(t, tinyWasm), nil)
-	if x.Equal(&z) {
-		t.Error("ELF equal to wasm")
-	}
-}
-
-func TestAnalyzeErrors(t *testing.T) {
-	var b Builder
-	var a Analysis
-	if err := b.Analyze(&a, bytes.NewReader([]byte("not a binary at all")), nil); err == nil {
-		t.Error("garbage analyzed")
-	}
-	// An object file's sections are not yet placed: no segment holds them.
-	bin := tinyboot(t, relocObj)
-	o := newOracle(t, bin)
-	analyze(t, &b, &a, bin, nil)
-	if len(a.Regions) != 0 || len(a.Sections) != len(o.secs) || elf.Type(a.FileType) != elf.ET_REL || o.f.Type != elf.ET_REL {
-		t.Errorf("object file: %d regions, %d sections (debug/elf %d), type %v", len(a.Regions), len(a.Sections), len(o.secs), a.FileType)
-	}
-	for i := range a.Sections {
-		if s := &a.Sections[i]; s.Region != -1 || s.LoadRegion != -1 || string(a.Bytes(s.Name)) != o.secs[i].name {
-			t.Errorf("%s placed in %d, %d", a.Bytes(s.Name), s.Region, s.LoadRegion)
-		}
-	}
-	if !json.Valid(a.AppendJSON(nil)) {
-		t.Error("invalid JSON")
 	}
 }
 
@@ -654,15 +116,15 @@ type uploadSection struct {
 }
 
 func TestReportJSON(t *testing.T) {
-	bin := tinyboot(t, blinkyELF)
-	o := newOracle(t, bin)
+	bin := elftest.Tinyboot(t, elftest.BlinkyELF)
+	o := elftest.NewOracle(t, bin)
 	var sc xld.Script
-	parseScript(t, &sc, nrf52Script)
-	var b Builder
-	var a Analysis
+	elftest.ParseScript(t, &sc, elftest.NRF52Script)
+	var b footprint.Builder
+	var a footprint.Analysis
 	analyze(t, &b, &a, bin, &sc)
 	a.SetToolchain("tinygo-0.40.0")
-	r := Report{Meta: testMeta(), Analysis: &a}
+	r := Report{Meta: testMeta(), Analysis: AppendAnalysis(nil, &a)}
 	body := r.AppendJSON(nil)
 
 	// The body holds exactly the fields upload.md documents.
@@ -694,8 +156,8 @@ func TestReportJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := &got.MemoryAnalysis
-	if g.Architecture != "ARM" || g.Machine != o.f.Machine.String() || g.FileType != o.f.Type.String() ||
-		g.EntryPoint != o.f.Entry || g.Toolchain != "tinygo-0.40.0" {
+	if g.Architecture != "ARM" || g.Machine != o.F.Machine.String() || g.FileType != o.F.Type.String() ||
+		g.EntryPoint != o.F.Entry || g.Toolchain != "tinygo-0.40.0" {
 		t.Errorf("memory_analysis: %s %s %s %#x %s", g.Architecture, g.Machine, g.FileType, g.EntryPoint, g.Toolchain)
 	}
 	// Region types are the MEMORY attributes, in rwx order.
@@ -704,14 +166,17 @@ func TestReportJSON(t *testing.T) {
 		name, region := string(sc.RegionName(i)), sc.Region(i)
 		var want []uploadSection
 		var used uint64
-		for _, s := range o.secs {
-			if holding(&sc, s.addr) == int32(i) {
-				want = append(want, uploadSection{s.name, s.addr, s.memSize, s.kind})
-				used += s.memSize
+		for _, s := range o.Secs {
+			if !s.Alloc {
+				continue // Only sections occupying memory are reported.
 			}
-			if s.fileSize > 0 && s.lma != s.addr && holding(&sc, s.lma) == int32(i) {
-				want = append(want, uploadSection{s.name, s.lma, s.fileSize, s.kind})
-				used += s.fileSize
+			if elftest.Holding(&sc, s.Addr) == int32(i) {
+				want = append(want, uploadSection{s.Name, s.Addr, s.MemSize, s.Kind})
+				used += s.MemSize
+			}
+			if s.FileSize > 0 && s.LMA != s.Addr && elftest.Holding(&sc, s.LMA) == int32(i) {
+				want = append(want, uploadSection{s.Name, s.LMA, s.FileSize, s.Kind})
+				used += s.FileSize
 			}
 		}
 		l := g.MemoryLayout[name]
@@ -724,26 +189,33 @@ func TestReportJSON(t *testing.T) {
 			t.Errorf("%s sections:\n%+v\nwant\n%+v", name, l.Sections, want)
 		}
 	}
-	if len(g.Symbols) != len(o.syms) {
-		t.Fatalf("%d symbols, debug/elf has %d", len(g.Symbols), len(o.syms))
-	}
-	for i, want := range o.syms {
-		s := &g.Symbols[i]
-		typ := "OBJECT"
-		if want.fn {
-			typ = "FUNC"
+	var syms []elftest.Symbol
+	var symIdx []int // Index of each of syms in a.Symbols, which lists them all.
+	for i, s := range o.Syms {
+		if s.Alloc {
+			syms = append(syms, s)
+			symIdx = append(symIdx, i)
 		}
-		pos := &a.Symbols[i] // Positions are TestSourceLines' to check.
-		if s.Name != want.name || s.Address != want.addr || s.Size != want.size || s.Type != typ ||
-			s.Binding != strings.TrimPrefix(want.bind.String(), "STB_") || s.Section != want.sec ||
+	}
+	if len(g.Symbols) != len(syms) {
+		t.Fatalf("%d symbols, debug/elf has %d in memory of %d", len(g.Symbols), len(syms), len(o.Syms))
+	}
+	for i, want := range syms {
+		s := &g.Symbols[i]
+		typ := strings.TrimPrefix(want.Type.String(), "STT_")
+		pos := &a.Symbols[symIdx[i]] // Positions are TestSourceLines' to check.
+		// The address is the ELF symbol value, as upload.md's example and the
+		// membrowse CLI give it: odd for a Thumb function.
+		if s.Name != want.Name || s.Address != want.Value || s.Size != want.Size || s.Type != typ ||
+			s.Binding != strings.TrimPrefix(want.Bind.String(), "STB_") || s.Section != want.Sec ||
 			s.SourceFile != string(a.Bytes(pos.File)) || s.SourceLine != pos.Line {
 			t.Errorf("symbol %d: %+v, want %+v", i, *s, want)
 		}
 	}
-	if len(g.ProgramHeaders) != len(o.f.Progs) {
-		t.Fatalf("%d program headers, debug/elf has %d", len(g.ProgramHeaders), len(o.f.Progs))
+	if len(g.ProgramHeaders) != len(o.F.Progs) {
+		t.Fatalf("%d program headers, debug/elf has %d", len(g.ProgramHeaders), len(o.F.Progs))
 	}
-	for i, want := range o.f.Progs {
+	for i, want := range o.F.Progs {
 		p := &g.ProgramHeaders[i]
 		var flags string
 		for _, f := range []struct {
@@ -777,25 +249,19 @@ func TestReportJSON(t *testing.T) {
 }
 
 func TestAllocs(t *testing.T) {
-	var b Builder
-	var a Analysis
+	var b footprint.Builder
+	var a footprint.Analysis
 	var sc xld.Script
-	parseScript(t, &sc, nrf52Script)
-	bin := bytes.NewReader(tinyboot(t, blinkyELF))
-	r := Report{Meta: testMeta(), Analysis: &a}
-	var body []byte
-	run := func() {
-		if err := b.Analyze(&a, bin, &sc); err != nil {
-			t.Fatal(err)
-		}
+	elftest.ParseScript(t, &sc, elftest.NRF52Script)
+	analyze(t, &b, &a, elftest.Tinyboot(t, elftest.BlinkyELF), &sc)
+	r := Report{Meta: testMeta()}
+	var analysis, body []byte
+	if n := testing.AllocsPerRun(5, func() {
+		analysis = AppendAnalysis(analysis[:0], &a)
+		r.Analysis = analysis
 		body = r.AppendJSON(body[:0])
-	}
-	run()
-	if b.LinesErr() != nil {
-		t.Fatal(b.LinesErr())
-	}
-	if n := testing.AllocsPerRun(5, run); n != 0 {
-		t.Errorf("Analyze+AppendJSON: %v allocations, want 0", n)
+	}); n != 0 {
+		t.Errorf("AppendAnalysis+AppendJSON: %v allocations, want 0", n)
 	}
 
 	var m MetricsRequest
@@ -809,80 +275,30 @@ func TestAllocs(t *testing.T) {
 	}
 }
 
-// BenchmarkAnalyze analyzes the blinky binary with its memory map into a
-// reused Analysis, as memci does for each target. memci's CI reports its
-// allocations, which should stay at zero, to MemBrowse as metrics.
-func BenchmarkAnalyze(b *testing.B) {
+// TestAnalysisJSON checks analyses without a linker script, of a WebAssembly
+// module and of an object file nothing is placed in, encode as JSON, and that
+// two analyses of one binary encode alike, which is what makes a report
+// identical to its parent's.
+func TestAnalysisJSON(t *testing.T) {
+	var b footprint.Builder
+	var x, y footprint.Analysis
+	for _, bin := range []string{elftest.BlinkyELF, elftest.TinyWasm, elftest.RelocObj} {
+		analyze(t, &b, &x, elftest.Tinyboot(t, bin), nil)
+		if body := AppendAnalysis(nil, &x); !json.Valid(body) {
+			t.Errorf("%s: invalid JSON:\n%s", bin, body)
+		}
+	}
 	var sc xld.Script
-	parseScript(b, &sc, nrf52Script)
-	bin := bytes.NewReader(tinyboot(b, blinkyELF))
-	var bl Builder
-	var a Analysis
-	// The first pass grows the tables every later one reuses; b.Loop starts
-	// counting after it.
-	if err := bl.Analyze(&a, bin, &sc); err != nil {
-		b.Fatal(err)
+	elftest.ParseScript(t, &sc, elftest.NRF52Script)
+	blinky := elftest.Tinyboot(t, elftest.BlinkyELF)
+	analyze(t, &b, &x, blinky, &sc)
+	analyze(t, &b, &y, blinky, &sc)
+	if !bytes.Equal(AppendAnalysis(nil, &x), AppendAnalysis(nil, &y)) {
+		t.Error("one binary encodes two ways")
 	}
-	b.ReportAllocs()
-	for b.Loop() {
-		if err := bl.Analyze(&a, bin, &sc); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func TestLinesSkipped(t *testing.T) {
-	b := Builder{NoLines: true}
-	var a Analysis
-	analyze(t, &b, &a, tinyboot(t, blinkyELF), nil)
-	for i := range a.Symbols {
-		if a.Symbols[i].File.Len() != 0 {
-			t.Fatal("NoLines attributed a source file")
-		}
-	}
-	// A root trims the paths beneath it.
-	b = Builder{}
-	analyzeBlinky(t, &b, &a)
-	var file string
-	for i := range a.Symbols {
-		if f := a.Bytes(a.Symbols[i].File); bytes.HasPrefix(f, []byte("/")) {
-			file = string(f)
-			break
-		}
-	}
-	if file == "" {
-		t.Fatal("no absolute source paths to trim")
-	}
-	root := filepath.Dir(file)
-	b.SourceRoot = root + "/"
-	analyzeBlinky(t, &b, &a)
-	found := false
-	for i := range a.Symbols {
-		f := string(a.Bytes(a.Symbols[i].File))
-		if strings.HasPrefix(f, root+"/") {
-			t.Fatalf("%s not trimmed of %s", f, root)
-		}
-		found = found || f == filepath.Base(file)
-	}
-	if !found {
-		t.Errorf("no symbol in %s after trimming", filepath.Base(file))
-	}
-}
-
-func TestTrimRoot(t *testing.T) {
-	for _, c := range []struct{ name, root, want string }{
-		{"/src/a/b.go", "/src", "a/b.go"},
-		{"/src/a/b.go", "/src/", "a/b.go"},
-		{"/src/a/b.go", "", "/src/a/b.go"},
-		{"/srcx/b.go", "/src", "/srcx/b.go"},
-		{"/src", "/src", "/src"},
-		{"/src/", "/src", "/src/"},
-		{"/", "/", "/"},
-		{"/a/b.go", "/", "a/b.go"},
-	} {
-		if got := string(trimRoot([]byte(c.name), c.root)); got != c.want {
-			t.Errorf("trimRoot(%q, %q) = %q, want %q", c.name, c.root, got, c.want)
-		}
+	analyze(t, &b, &y, blinky, nil)
+	if bytes.Equal(AppendAnalysis(nil, &x), AppendAnalysis(nil, &y)) {
+		t.Error("encodes alike with different regions")
 	}
 }
 
@@ -968,13 +384,6 @@ func TestMetrics(t *testing.T) {
 	}
 }
 
-func TestSummaryQuery(t *testing.T) {
-	q := SummaryQuery{Commit: Hash{1, 2}, Files: true}
-	if got := string(q.AppendQuery(nil)); got != "commit=0102000000000000000000000000000000000000&files=true" {
-		t.Error(got)
-	}
-}
-
 func TestDecodeResponse(t *testing.T) {
 	var up Response[UploadResult]
 	err := DecodeResponse([]byte(`{
@@ -1012,22 +421,6 @@ func TestDecodeResponse(t *testing.T) {
 		t.Errorf("deferred: %v %+v", err, up)
 	}
 
-	var sum Response[Summary]
-	err = DecodeResponse([]byte(`{"success": true, "data": {"commit_sha": "abc", "pr_number": null,
-		"targets": [{"target_name": "stm32f4", "alerts": null, "changes_summary": {
-			"memory_layout": {"FLASH": {"address": 134217728, "limit_size": 1048576, "used_size": 350536,
-				"free_size": -1, "utilization_percent": 33.4, "type": "rx",
-				"sections": [{"name": ".text", "address": 134348800, "size": 350476, "type": "code"}]}},
-			"changes": {"sections": {"added": [{"name": ".text", "size": 1}]}}}}]}}`), &sum)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ts := sum.Data.Targets
-	if len(ts) != 1 || ts[0].ChangesSummary.MemoryLayout["FLASH"].FreeSize != -1 ||
-		ts[0].ChangesSummary.MemoryLayout["FLASH"].Sections[0].Type != "code" || sum.Data.PRNumber != "" {
-		t.Errorf("%+v", sum)
-	}
-
 	var met Response[MetricsResult]
 	if err := DecodeResponse([]byte(`{"success": false, "error": "nope"}`), &met); err != nil || met.Success || met.Error != "nope" {
 		t.Errorf("%v %+v", err, met)
@@ -1038,7 +431,7 @@ func TestDecodeResponse(t *testing.T) {
 }
 
 func TestErrors(t *testing.T) {
-	for e := ErrMetricsFull; e <= ErrNoProgress; e++ {
+	for e := ErrMetricsFull; e <= ErrAncestryFull; e++ {
 		if strings.HasPrefix(e.Error(), "mbErr(") {
 			t.Errorf("error %d has no text", e)
 		}
