@@ -532,21 +532,6 @@ func gitMetadata(cfg config, dir string) (membrowse.Git, error) {
 		g.Parent = parents[0]
 	}
 
-	// A shallow clone, as CI makes, has only as much history as it fetched.
-	out, err = command(cfg, dir, []string{"git", "rev-list", "--first-parent",
-		"--max-count=" + strconv.Itoa(membrowse.MaxAncestry), "HEAD"})
-	if err != nil {
-		return g, err
-	}
-	for _, line := range strings.Fields(string(out)) {
-		h, err := membrowse.ParseHash(line)
-		if err != nil {
-			return g, err
-		}
-		if g.Ancestry.Push(h) != nil {
-			break
-		}
-	}
 	if out, err = command(cfg, dir, []string{"git", "tag", "--points-at", "HEAD"}); err == nil {
 		g.Tags = strings.Fields(string(out))
 	}
@@ -563,6 +548,7 @@ func gitMetadata(cfg config, dir string) (membrowse.Git, error) {
 			}
 		}
 	}
+	var prHead string
 	if path := os.Getenv("GITHUB_EVENT_PATH"); path != "" {
 		if data, err := os.ReadFile(path); err == nil {
 			var ev struct {
@@ -572,6 +558,9 @@ func gitMetadata(cfg config, dir string) (membrowse.Git, error) {
 					User   struct {
 						Login string `json:"login"`
 					} `json:"user"`
+					Head struct {
+						SHA string `json:"sha"`
+					} `json:"head"`
 				} `json:"pull_request"`
 				Repository struct {
 					DefaultBranch string `json:"default_branch"`
@@ -580,7 +569,7 @@ func gitMetadata(cfg config, dir string) (membrowse.Git, error) {
 			}
 			if jsonx.Decode(data, &ev, 0) == nil {
 				pr := &ev.PullRequest
-				g.PRNumber, g.PRName, g.PRAuthor = pr.Number, pr.Title, pr.User.Login
+				g.PRNumber, g.PRName, g.PRAuthor, prHead = pr.Number, pr.Title, pr.User.Login, pr.Head.SHA
 				g.DefaultBranch = ev.Repository.DefaultBranch
 				// A re-run replays the push's event but resets no branch, as
 				// the membrowse tool reasons.
@@ -589,7 +578,39 @@ func gitMetadata(cfg config, dir string) (membrowse.Git, error) {
 			}
 		}
 	}
+	// The ancestry starts at the commit the reports are filed under: on a
+	// pull request the head, the second parent of GitHub's merge.
+	from := g.Commit
+	if len(parents) == 2 && strings.EqualFold(parents[1].String(), prHead) {
+		from = parents[1]
+	}
+	ancestry(cfg, dir, from, &g.Ancestry)
 	return g, nil
+}
+
+// ancestry sets dst to the first-parent history of commit, newest first, as
+// much of it as the portal takes, which it uses to compare past commits that
+// have no report. A shallow clone, as CI makes, is deepened first. History
+// that cannot be had is left out: it is no reason to fail.
+func ancestry(cfg config, dir string, commit membrowse.Hash, dst *membrowse.Ancestry) {
+	rev, max := commit.String(), strconv.Itoa(membrowse.MaxAncestry)
+	dst.Reset()
+	if out, err := command(cfg, dir, []string{"git", "rev-parse", "--is-shallow-repository"}); err == nil && strings.TrimSpace(string(out)) == "true" {
+		if _, err := command(cfg, dir, []string{"git", "fetch", "--no-tags", "--quiet", "--depth=" + max, "origin", rev}); err != nil {
+			fmt.Fprintf(os.Stderr, "memci: deepening %s's history for MemBrowse: %v\n", rev, err)
+		}
+	}
+	out, err := command(cfg, dir, []string{"git", "rev-list", "--first-parent", "--max-count=" + max, rev})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "memci: no MemBrowse ancestry for %s: %v\n", rev, err)
+		return
+	}
+	for _, line := range strings.Fields(string(out)) {
+		h, err := membrowse.ParseHash(line)
+		if err != nil || dst.Push(h) != nil {
+			break
+		}
+	}
 }
 
 // commitParents returns the parents a raw commit object names, in order.

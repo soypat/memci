@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -295,6 +296,55 @@ func TestGitMetadataEvent(t *testing.T) {
 		g, err := gitMetadata(config{}, dir)
 		if err != nil || g.Forced != c.forced || g.PRNumber != 7 || g.PRAuthor != "octocat" {
 			t.Errorf("%s attempt %s: forced %v, pull request %d by %q, %v", c.event, c.attempt, g.Forced, g.PRNumber, g.PRAuthor, err)
+		}
+	}
+}
+
+// TestGitMetadataAncestry checks a shallow clone, as CI checks out, reports
+// the first-parent history of the commit its reports are filed under,
+// fetching it: on a pull request the head GitHub merged into its base, not
+// the merge.
+func TestGitMetadataAncestry(t *testing.T) {
+	src := t.TempDir()
+	gitIn(t, src, "init", "-q", "-b", "main")
+	commit := func(msg string) string {
+		gitIn(t, src, "commit", "-q", "--allow-empty", "-m", msg)
+		return gitIn(t, src, "rev-parse", "HEAD")
+	}
+	commit("c1")
+	fork := commit("c2")
+	tip := commit("c3")
+	gitIn(t, src, "switch", "-q", "-c", "feature", fork)
+	commit("f1")
+	head := commit("f2")
+	// GitHub's merge of the pull request: the base's tip, then the head.
+	merge := gitIn(t, src, "commit-tree", gitIn(t, src, "rev-parse", "HEAD^{tree}"), "-p", tip, "-p", head, "-m", "merge")
+	gitIn(t, src, "branch", "merge", merge)
+	line := func(rev string) []string { return strings.Fields(gitIn(t, src, "rev-list", "--first-parent", rev)) }
+	event := func(prHead string) string {
+		path := filepath.Join(t.TempDir(), "event.json")
+		writeFiles(t, filepath.Dir(path), map[string]string{"event.json": `{"pull_request": {"number": 7, "head": {"sha": "` + prHead + `"}}}`})
+		return path
+	}
+	for _, c := range []struct {
+		name, branch, event string
+		parent              string
+		want                []string
+	}{
+		{"pull request", "merge", event(head), tip, line(head)},
+		{"push", "main", "", fork, line(tip)},
+		{"merge of another head", "merge", event(fork), tip, line(merge)},
+	} {
+		dst := filepath.Join(t.TempDir(), "clone")
+		gitIn(t, ".", "clone", "-q", "--depth=1", "-b", c.branch, "file://"+src, dst)
+		t.Setenv("GITHUB_EVENT_PATH", c.event)
+		g, err := gitMetadata(config{}, dst)
+		var got []string
+		for _, h := range g.Ancestry.Hashes() {
+			got = append(got, h.String())
+		}
+		if err != nil || !slices.Equal(got, c.want) || g.Parent.String() != c.parent {
+			t.Errorf("%s: parent %s, ancestry %q, %v; want %s, %q", c.name, g.Parent, got, err, c.parent, c.want)
 		}
 	}
 }
