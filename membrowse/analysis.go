@@ -136,9 +136,7 @@ func (a *Analysis) strFrom(off int) Str {
 }
 
 // Equal reports whether a and b describe the same footprint: whether their
-// encodings, as [Analysis.AppendJSON] writes them, are equal. Two builds of a
-// commit and its parent that are Equal let the report say identical and leave
-// the analysis out.
+// encodings, as [Analysis.AppendJSON] writes them, are equal.
 func (a *Analysis) Equal(b *Analysis) bool {
 	if a.Format != b.Format || a.Machine != b.Machine || a.FileType != b.FileType ||
 		a.Entry != b.Entry || !bytes.Equal(a.Bytes(a.Toolchain), b.Bytes(b.Toolchain)) ||

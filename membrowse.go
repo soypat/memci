@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -24,15 +23,16 @@ import (
 // one report per target with "membrowse": true, and the benchmark metrics.
 // memci -membrowse-upload, which memci/publish runs, sends them.
 //
-// One Builder, Script and pair of Analyses serve every target and both
-// revisions, so analyzing many targets costs the memory of the largest.
+// A report describes the head build alone: the portal compares it with the
+// report of the commit it names as its parent, so the base build memci diffs
+// against plays no part. One Builder, Script and Analysis serve every target,
+// so analyzing many targets costs the memory of the largest.
 type mbWriter struct {
-	dir        string
-	builder    membrowse.Builder
-	script     xld.Script
-	base, head membrowse.Analysis
-	meta       membrowse.Metadata
-	baseCommit membrowse.Hash
+	dir     string
+	builder membrowse.Builder
+	script  xld.Script
+	head    membrowse.Analysis
+	meta    membrowse.Metadata
 	// target is the first target reported, which benchmark metrics are
 	// attached to: the portal keeps metrics per target and commit.
 	target string
@@ -48,59 +48,35 @@ func newMBWriter(cfg config) (*mbWriter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading %s's commit: %w", cfg.headRef, err)
 	}
-	w.meta = membrowse.Metadata{Git: git}
+	w.meta = membrowse.Metadata{Git: git, Identical: cfg.membrowseIdentical}
 	if info, ok := debug.ReadBuildInfo(); ok {
 		w.meta.AnalysisVersion = info.Main.Version
-	}
-	out, err := command(cfg, cfg.baseDir, []string{"git", "rev-parse", "HEAD"})
-	if err == nil {
-		w.baseCommit, err = membrowse.ParseHash(bytes.TrimSpace(out))
-	}
-	if err != nil {
-		return nil, fmt.Errorf("reading %s's commit: %w", cfg.baseRef, err)
 	}
 	return w, nil
 }
 
-// report analyzes both builds of a target and writes the head's report. The
-// report is marked identical, and carries no analysis, when the base is the
-// head's parent and the two footprints match. A target with no base build,
-// basePath "", is reported in full.
-//
-// A linker script the base revision does not have yet is no error: its build
-// is analyzed with inferred regions, and differs from the head's.
-func (w *mbWriter) report(cfg config, t target, basePath, headPath string) error {
-	analyze := func(dir, ref, elf string, dst *membrowse.Analysis) error {
-		var layout *xld.Script
-		if t.LD != "" {
-			err := loadScript(&w.script, t, dir)
-			switch {
-			case err == nil:
-				layout = &w.script
-			case dir == cfg.baseDir && errors.Is(err, fs.ErrNotExist):
-			default:
-				return fmt.Errorf("linker script of %s at %s: %w", t.Name, ref, err)
-			}
-		}
-		if err := analyzeBinary(cfg, &w.builder, layout, dir, elf, dst); err != nil {
-			return fmt.Errorf("analyzing %s at %s: %w", t.Name, ref, err)
-		}
-		return nil
-	}
-	if basePath != "" {
-		if err := analyze(cfg.baseDir, cfg.baseRef, basePath, &w.base); err != nil {
-			return err
-		}
-	}
-	if err := analyze(cfg.headDir, cfg.headRef, headPath, &w.head); err != nil {
-		return err
-	}
+// report writes the report of a target's head build, the binary at headPath.
+// With -membrowse-identical the report says the footprint is its parent's and
+// carries no analysis, and the binary is not read: headPath may be "".
+func (w *mbWriter) report(cfg config, t target, headPath string) error {
 	if w.target == "" {
 		w.target = t.Name
 	}
 	w.meta.Target = t.Name
-	w.meta.Identical = basePath != "" && w.meta.Git.Parent == w.baseCommit && w.head.Equal(&w.base)
-	r := membrowse.Report{Meta: w.meta, Analysis: &w.head}
+	r := membrowse.Report{Meta: w.meta}
+	if !w.meta.Identical {
+		var layout *xld.Script
+		if t.LD != "" {
+			if err := loadScript(&w.script, t, cfg.headDir); err != nil {
+				return fmt.Errorf("linker script of %s at %s: %w", t.Name, cfg.headRef, err)
+			}
+			layout = &w.script
+		}
+		if err := analyzeBinary(cfg, &w.builder, layout, cfg.headDir, headPath, &w.head); err != nil {
+			return fmt.Errorf("analyzing %s at %s: %w", t.Name, cfg.headRef, err)
+		}
+		r.Analysis = &w.head
+	}
 	w.buf = r.AppendJSON(w.buf[:0])
 	return os.WriteFile(filepath.Join(w.dir, fileSafe(t.Name)+".upload.json"), w.buf, 0o644)
 }
@@ -371,4 +347,72 @@ func changeRows(target string, c *membrowse.ChangeSet) []Row {
 		}
 	}
 	return rows
+}
+
+// membrowseOnly is memci -membrowse-only: it writes the MemBrowse upload bodies
+// of the -head checkout and nothing else. Only the targets with
+// "membrowse": true are built, and the benchmarks named by -bench run once, for
+// metrics.json. There is no base to build or diff against and no report.
+//
+// With -membrowse-identical nothing is built at all: the reports carry no
+// analysis.
+func membrowseOnly(cfg config) error {
+	switch {
+	case cfg.membrowseDir == "":
+		return errors.New("-membrowse-only needs -membrowse-dir")
+	case cfg.baseDir != "":
+		return errors.New("-membrowse-only builds the -head checkout alone; -base has no use with it")
+	case cfg.out != "":
+		return errors.New("-membrowse-only writes no report; -o has no use with it")
+	case cfg.targets == "" && cfg.targetsJSON == "":
+		return errors.New("-membrowse-only: nothing to report: -targets and -targets-json are both empty")
+	}
+	dir, err := os.MkdirTemp("", "memci")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	targets, err := targetsFor(cfg, dir)
+	if err != nil {
+		return err
+	}
+	targets = slices.DeleteFunc(targets, func(t target) bool { return !t.Membrowse })
+	if len(targets) == 0 {
+		return errors.New(`-membrowse-only: no target has "membrowse": true`)
+	}
+	mb, err := newMBWriter(cfg)
+	if err != nil {
+		return err
+	}
+	for _, t := range targets {
+		var headPath string
+		if !cfg.membrowseIdentical {
+			if err := build(cfg, t, cfg.headDir); err != nil {
+				return fmt.Errorf("building %s at %s: %w", t.Name, cfg.headRef, err)
+			}
+			headPath = t.elfPath(cfg.headDir)
+		}
+		if err := mb.report(cfg, t, headPath); err != nil {
+			return err
+		}
+		if headPath != "" {
+			if err := saveArtifacts(cfg, t, "", headPath, nil); err != nil {
+				return fmt.Errorf("keeping artifacts of %s: %w", t.Name, err)
+			}
+		}
+	}
+	if cfg.benchPattern != "" {
+		out, err := goCmd(cfg, cfg.headDir, benchArgs(cfg)...)
+		if err != nil {
+			return fmt.Errorf("benchmarking %s: %w", cfg.headRef, err)
+		}
+		head, err := parseBench(bytes.NewReader(out))
+		if err != nil {
+			return err
+		}
+		if err := mb.metrics(head, modulePath(cfg, cfg.headDir)); err != nil {
+			return err
+		}
+	}
+	return nil
 }

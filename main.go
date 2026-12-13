@@ -37,28 +37,30 @@ import (
 const defaultMarker = "<!-- memci -->"
 
 type config struct {
-	baseDir, headDir string
-	baseRef, headRef string
-	benchPattern     string
-	count            string
-	benchtime        string
-	testTimeout      string
-	targets          string
-	targetsJSON      string
-	kind             string
-	bindiff          string
-	tolBytes         float64
-	tolPct           float64
-	top              int
-	failOnGrowth     int64
-	title            string
-	marker           string
-	out              string
-	membrowseDir     string
-	artifactsDir     string
-	membrowseUpload  string
-	membrowseURL     string
-	verbose          bool
+	baseDir, headDir   string
+	baseRef, headRef   string
+	benchPattern       string
+	count              string
+	benchtime          string
+	testTimeout        string
+	targets            string
+	targetsJSON        string
+	kind               string
+	bindiff            string
+	tolBytes           float64
+	tolPct             float64
+	top                int
+	failOnGrowth       int64
+	title              string
+	marker             string
+	out                string
+	membrowseDir       string
+	artifactsDir       string
+	membrowseUpload    string
+	membrowseURL       string
+	membrowseOnly      bool
+	membrowseIdentical bool
+	verbose            bool
 }
 
 func main() {
@@ -70,7 +72,7 @@ func main() {
 
 func run() error {
 	var cfg config
-	flag.StringVar(&cfg.baseDir, "base", "", "Directory holding the base revision's checkout. Required.")
+	flag.StringVar(&cfg.baseDir, "base", "", "Directory holding the base revision's checkout. Required, except with -membrowse-only.")
 	flag.StringVar(&cfg.headDir, "head", ".", "Directory holding the revision under test.")
 	flag.StringVar(&cfg.baseRef, "base-ref", "base", "Label for the base revision in the report.")
 	flag.StringVar(&cfg.headRef, "head-ref", "head", "Label for the head revision in the report.")
@@ -93,11 +95,16 @@ func run() error {
 	flag.StringVar(&cfg.artifactsDir, "artifacts-dir", "", "Copy the files each target's upload_artifacts names here, in a directory per target.")
 	flag.StringVar(&cfg.membrowseUpload, "membrowse-upload", "", "Send the MemBrowse bodies in this directory, which -membrowse-dir wrote, to the portal, and do nothing else. The API key is read from MEMBROWSE_API_KEY. In GitHub Actions only a workflow_run job may, as memci/publish does.")
 	flag.StringVar(&cfg.membrowseURL, "membrowse-url", membrowse.DefaultBaseURL, "MemBrowse portal origin for -membrowse-upload.")
+	flag.BoolVar(&cfg.membrowseOnly, "membrowse-only", false, "Write the MemBrowse upload bodies of the -head checkout and do nothing else: no base, no diff, no report. Needs -membrowse-dir. Benchmarks named by -bench run once, for metrics.json.")
+	flag.BoolVar(&cfg.membrowseIdentical, "membrowse-identical", false, "Mark every MemBrowse report identical to its parent's, for a commit with no build-relevant change: the reports carry no memory analysis and the binaries are not analyzed.")
 	flag.BoolVar(&cfg.verbose, "v", false, "Log each command as it runs.")
 	flag.Parse()
 
 	if cfg.membrowseUpload != "" {
 		return publish(cfg, os.Stdout)
+	}
+	if cfg.membrowseOnly {
+		return membrowseOnly(cfg)
 	}
 
 	if cfg.baseDir == "" {
@@ -207,7 +214,9 @@ func targetsFor(cfg config, outDir string) ([]target, error) {
 		if err != nil {
 			return nil, err
 		}
-		if file != "" {
+		// Without a base, as with -membrowse-only, there is no base list to
+		// read and every target is the head's.
+		if file != "" && cfg.baseDir != "" {
 			if names, ok := baseTargetNames(cfg, file); ok {
 				for i := range explicit {
 					explicit[i].headOnly = !names[explicit[i].Name]
@@ -280,16 +289,21 @@ func baseTargetNames(cfg config, file string) (names map[string]bool, ok bool) {
 	return names, true
 }
 
-// measureBench benchmarks both revisions and builds the allocation tables.
-// With mb, it also writes the head's results as MemBrowse metrics.
-func measureBench(cfg config, mb *mbWriter) ([]section, error) {
-	args := []string{"test",
+// benchArgs returns the go command line that runs the benchmarks.
+func benchArgs(cfg config) []string {
+	return []string{"test",
 		"-run=^$", "-bench=.", "-benchmem",
 		"-count=" + cfg.count,
 		"-benchtime=" + cfg.benchtime,
 		"-timeout=" + cfg.testTimeout,
 		cfg.benchPattern,
 	}
+}
+
+// measureBench benchmarks both revisions and builds the allocation tables.
+// With mb, it also writes the head's results as MemBrowse metrics.
+func measureBench(cfg config, mb *mbWriter) ([]section, error) {
+	args := benchArgs(cfg)
 	baseOut, err := goCmd(cfg, cfg.baseDir, args...)
 	if err != nil {
 		return nil, fmt.Errorf("benchmarking %s: %w", cfg.baseRef, err)
@@ -418,7 +432,7 @@ func measureSize(cfg config, targets []target, dir string, mb *mbWriter) (sectio
 			}
 		}
 		if mb != nil && t.Membrowse {
-			if err := mb.report(cfg, t, basePath, headPath); err != nil {
+			if err := mb.report(cfg, t, headPath); err != nil {
 				return section{}, nil, err
 			}
 		}

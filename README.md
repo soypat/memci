@@ -208,6 +208,7 @@ called memci/comment before it uploaded.
 | `args` | | Flags for memci, below. |
 | `bindiff` | `github.com/soypat/tinyboot/cmd/bindiff@latest` | Installed if it contains `@`, otherwise run as a command. |
 | `targets` | | The build list: a JSON array, or the path of a `.json` file in the repo holding one. Without one, every main package gets a host build. |
+| `membrowse-only` | `false` | `true` makes only the [MemBrowse](#membrowse) reports of the checkout: no base revision, no diff, no memci report. |
 
 Those are the whole surface: `targets` says what to build, `args` says how memci
 runs. A build command naming a toolchain — TinyGo, a cross-compiler, anything —
@@ -322,6 +323,8 @@ go run github.com/soypat/memci@latest -base /tmp/base -targets ./cmd/...
 | `-artifacts-dir` | | Copy the files each target's `upload_artifacts` names here, a directory per target. The action sets it. |
 | `-membrowse-upload` | | Send the bodies `-membrowse-dir` wrote to this directory to MemBrowse, and do nothing else. The key is read from `MEMBROWSE_API_KEY`. |
 | `-membrowse-url` | `https://api.membrowse.com` | MemBrowse origin for `-membrowse-upload`. |
+| `-membrowse-only` | `false` | Write the MemBrowse upload bodies of the `-head` checkout and do nothing else: no `-base`, no diff, no report. Needs `-membrowse-dir`. |
+| `-membrowse-identical` | `false` | Mark every MemBrowse report identical to its parent's, for a commit with no build-relevant change: no memory analysis is made or sent. |
 
 `-kind` is worth tuning to the binary. For firmware, `segment` is the flash
 footprint and `package` explains it. For host binaries much of the file is
@@ -344,9 +347,9 @@ beside the report, and [memci/publish uploads them](#uploading):
 
 - `<target>.upload.json` for each such target: the memory regions, the sections
   placed in them, every function and data object, and the program headers.
-  Functions carry the source file and line the DWARF line table gives them. When the base is the
-  head's parent and both builds have the same footprint, the report is marked
-  `identical` and carries no analysis.
+  Functions carry the source file and line the DWARF line table gives them.
+  The report describes the head build alone: MemBrowse compares it with the
+  report of its parent commit, so the base memci diffs against plays no part.
 - `metrics.json` with each benchmark's median `B/op` and `allocs/op`, attached
   to the first such target. More than 200 metrics spill into `metrics.2.json`
   and on.
@@ -378,6 +381,22 @@ memci's own [workflow](.github/workflows/memci.yml) does this to report
 [testdata/tinygo-main](testdata/tinygo-main), memci's core packages built for
 the Pico, from [.github/memci.json](.github/memci.json), and
 [memci-publish.yml](.github/workflows/memci-publish.yml) uploads it.
+
+### Reports without a diff
+
+`memci -membrowse-only -membrowse-dir DIR` writes the upload bodies of one
+checkout, `-head` (the current directory by default), and nothing else. Only
+the targets with `"membrowse": true` are built, the benchmarks `-bench` names
+run once for `metrics.json`, and there is no `-base`, no bindiff and no report.
+It suits a push that only records its commit at MemBrowse, a run on a local
+build, and reports of past commits. The action's `membrowse-only: "true"` input
+runs it, and memci/publish uploads its bodies as usual.
+
+`-membrowse-identical` marks every report identical to its parent's: the
+commit changed nothing that reaches the build, so the report carries no
+analysis and MemBrowse keeps the parent's. memci then analyzes no binary, and
+with `-membrowse-only` builds none. Whether a commit qualifies is the
+workflow's call, as with the membrowse CLI's `--identical`.
 
 ### Uploading
 
