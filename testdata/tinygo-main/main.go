@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/soypat/memci/footprint"
 	"github.com/soypat/memci/membrowse"
 	"github.com/soypat/tinyboot/build"
 	"github.com/soypat/tinyboot/build/xld"
@@ -69,10 +70,10 @@ func run(w io.Writer) error {
 		return err
 	}
 	bin := appendELF(nil)
-	var b membrowse.Builder
-	var a membrowse.Analysis
+	var b footprint.Builder
+	var a footprint.Analysis
 	for range 2 { // The second pass reuses every table the first grew.
-		if err := b.Analyze(&a, bytes.NewReader(bin), &sc); err != nil {
+		if err := b.Analyze(&a, bytes.NewReader(bin), int64(len(bin)), &sc); err != nil {
 			return err
 		}
 	}
@@ -99,23 +100,32 @@ func run(w io.Writer) error {
 	sections := [...]struct {
 		name               string
 		addr, size, lma    uint64
-		kind               string
+		class              xobj.Class
 		region, loadRegion int32
 	}{
-		{".text", textAddr, textSize, textAddr, "code", flash, -1},
-		{".data", dataAddr, dataSize, dataLMA, "data", ram, flash},
-		{".bss", bssAddr, bssSize, bssAddr, "data", ram, -1},
+		{".text", textAddr, textSize, textAddr, xobj.ClassCode, flash, -1},
+		{".data", dataAddr, dataSize, dataLMA, xobj.ClassData, ram, flash},
+		{".bss", bssAddr, bssSize, bssAddr, xobj.ClassBSS, ram, -1},
 	}
-	c.check(len(a.Sections) == len(sections), "loaded sections")
-	if c.err != nil {
-		return c.err
-	}
-	for i, want := range sections {
+	n := 0
+	for i := range a.Sections {
 		s := &a.Sections[i]
+		if !s.Resident {
+			c.check(s.Region < 0 && s.LoadRegion < 0, "section in no region")
+			continue
+		}
+		c.check(n < len(sections), "loaded sections")
+		if c.err != nil {
+			return c.err
+		}
+		want := sections[n]
+		n++
 		c.check(string(a.Bytes(s.Name)) == want.name && s.Addr == want.addr && s.MemSize == want.size &&
-			s.LMA == want.lma && s.Kind() == want.kind && s.Region == want.region && s.LoadRegion == want.loadRegion,
+			s.LMA == want.lma && s.Class == want.class && s.Region == want.region && s.LoadRegion == want.loadRegion,
 			"section "+want.name)
 	}
+	c.check(n == len(sections) && len(a.Sections) > n, "loaded sections")
+	c.check(a.FileSize == int64(len(bin)) && a.HeaderBytes > 0, "file size")
 	c.check(a.Regions[boot2].Used == 0, "BOOT2_TEXT used")
 	c.check(a.Regions[flash].Used == textSize+dataSize, "FLASH_TEXT used")
 	c.check(a.Regions[ram].Used == dataSize+bssSize, "RAM used")
@@ -154,9 +164,10 @@ func run(w io.Writer) error {
 	c.check(err == nil, "parsing a commit hash")
 	meta := membrowse.Metadata{Target: "pico", Git: membrowse.Git{Commit: commit, Message: "firmware"}}
 	meta.Git.Ancestry.Push(commit)
-	r := membrowse.Report{Meta: meta, Analysis: &a}
+	r := membrowse.Report{Meta: meta, Analysis: membrowse.AppendAnalysis(nil, &a)}
 	upload := r.AppendJSON(nil)
-	c.check(json.Valid(upload) && bytes.Contains(upload, []byte(`"reset_handler"`)), "upload body")
+	c.check(json.Valid(upload) && bytes.Contains(upload, []byte(`"reset_handler"`)) &&
+		bytes.Contains(upload, []byte(`{"name":".text","address":268435712,"size":`)), "upload body")
 
 	var m membrowse.MetricsRequest
 	m.Reset("pico", commit)

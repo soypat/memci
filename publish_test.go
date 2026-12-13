@@ -3,17 +3,24 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"html"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/soypat/memci/footprint"
+	"github.com/soypat/memci/internal/jsonx"
 	"github.com/soypat/memci/membrowse"
 	"github.com/soypat/tinyboot/build/xobj"
 )
@@ -46,6 +53,14 @@ func runEvent(t *testing.T, event, headRepo string, prs ...map[string]any) strin
 	return path
 }
 
+func hash(s string) membrowse.Hash {
+	h, err := membrowse.ParseHash(s)
+	if err != nil {
+		panic(err)
+	}
+	return h
+}
+
 func pr(n int) map[string]any {
 	return map[string]any{"number": n, "base": map[string]any{"sha": baseSHA}}
 }
@@ -58,11 +73,11 @@ func TestRunIdentity(t *testing.T) {
 		err  string
 	}{
 		{name: "push", path: func(t *testing.T) string { return runEvent(t, "push", "owner/repo") },
-			want: identity{commit: headSHA, branch: "feature", repository: "owner/repo", defaultBranch: "main"}},
+			want: identity{commit: hash(headSHA), branch: "feature", repository: "owner/repo", defaultBranch: "main"}},
 		{name: "pull request", path: func(t *testing.T) string { return runEvent(t, "pull_request", "owner/repo", pr(7)) },
-			want: identity{commit: headSHA, branch: "feature", repository: "owner/repo", defaultBranch: "main", pr: 7, base: baseSHA}},
+			want: identity{commit: hash(headSHA), branch: "feature", repository: "owner/repo", defaultBranch: "main", pr: 7, base: hash(baseSHA)}},
 		{name: "pull request unlisted", path: func(t *testing.T) string { return runEvent(t, "pull_request", "Owner/Repo") },
-			want: identity{commit: headSHA, branch: "feature", repository: "owner/repo", defaultBranch: "main"}},
+			want: identity{commit: hash(headSHA), branch: "feature", repository: "owner/repo", defaultBranch: "main"}},
 		{name: "fork", path: func(t *testing.T) string { return runEvent(t, "pull_request", "stranger/repo", pr(7)) }, err: "fork"},
 		{name: "dispatch", path: func(t *testing.T) string { return runEvent(t, "workflow_dispatch", "owner/repo") }, err: "workflow_dispatch"},
 		{name: "not workflow_run", path: func(t *testing.T) string {
@@ -86,119 +101,118 @@ func TestRunIdentity(t *testing.T) {
 	}
 }
 
-// uploadBody is a body as a measuring run writes it, with what a pull
-// request run measured: the merge commit, and the event's PR details.
-func uploadBody(t *testing.T) []byte {
-	t.Helper()
-	merge, _ := membrowse.ParseHash(mergeSHA)
-	m := membrowse.Metadata{
-		Target: "pico", AnalysisVersion: "v1",
-		Git: membrowse.Git{Commit: merge, Parent: merge, Message: "m", Time: time.Unix(0, 0).UTC(),
-			Branch: "spoofed", Repository: "stranger/repo", DefaultBranch: "main", AuthorName: "a", AuthorEmail: "a@b",
-			PRNumber: 999, PRName: "title", Tags: []string{"v1"}},
+// fixtureRun is a run as a measuring job writes it, with what a pull request
+// run measured: GitHub's merge commit, and the event's PR details.
+func fixtureRun() *Run {
+	merge := hash(mergeSHA)
+	g := membrowse.Git{Commit: merge, Parent: merge, Message: "m", Time: time.Unix(0, 0).UTC(),
+		Branch: "spoofed", Repository: "stranger/repo", DefaultBranch: "main", AuthorName: "a", AuthorEmail: "a@b",
+		PRNumber: 999, PRName: "title", Tags: []string{"v1"}}
+	g.Ancestry.Push(merge)
+	return &Run{
+		Version: runVersion, Tool: "v1", Marker: defaultMarker, BaseRef: "main", HeadRef: "feature", Top: 25,
+		Kind: "package",
+		Targets: []TargetRun{
+			{Name: "pico", Build: "tinygo build -o fw.elf", Mem: true, Base: 1000, Head: 1100,
+				Changes:   []ChangeRun{{Name: "main", Base: 100, Head: 200}},
+				Regions:   []RegionRun{{Name: "FLASH", Limit: 2 << 20, Base: 1000, Head: 1100}},
+				Membrowse: true,
+				// An entry point no float64 holds exactly.
+				MemoryAnalysis: membrowse.AppendAnalysis(nil, &footprint.Analysis{Format: xobj.FormatELF, Entry: math.MaxUint64})},
+			{Name: "host", Build: "go build", Base: 10, Head: 10},
+		},
+		Bench: &Benchmarks{TolBytes: 8, TolPct: 1, Module: "example.com/m", Results: []BenchResult{
+			{Package: "example.com/m", Name: "BenchmarkAnalyze", BytesBase: ptr(0.0), BytesHead: ptr(0.0), AllocsBase: ptr(1.0), AllocsHead: ptr(0.0)},
+		}},
+		Git: gitRunOf(&g),
 	}
-	m.Git.Ancestry.Push(merge)
-	// An entry point no float64 holds exactly.
-	a := &membrowse.Analysis{Format: xobj.FormatELF, Entry: math.MaxUint64}
-	return (&membrowse.Report{Meta: m, Analysis: a}).AppendJSON(nil)
 }
 
-func gitOf(t *testing.T, body []byte) map[string]any {
+// encodeRun encodes r as -data writes it.
+func encodeRun(t *testing.T, r *Run) []byte {
 	t.Helper()
-	var doc struct {
-		Metadata struct {
-			Git map[string]any `json:"git"`
-		} `json:"metadata"`
-	}
-	if err := json.Unmarshal(body, &doc); err != nil {
+	b, err := jsonx.Encode(r)
+	if err != nil {
 		t.Fatal(err)
 	}
-	return doc.Metadata.Git
+	return b
 }
 
-func TestRewriteUpload(t *testing.T) {
-	body := uploadBody(t)
-	if !bytes.Contains(body, []byte("18446744073709551615")) {
-		t.Fatal("fixture lacks the large address")
+func TestRunRoundTrip(t *testing.T) {
+	want := fixtureRun()
+	got, err := decodeRun(encodeRun(t, want))
+	if err != nil {
+		t.Fatal(err)
 	}
-	push := identity{commit: headSHA, branch: "main", repository: "owner/repo", defaultBranch: "main"}
-	pull := identity{commit: headSHA, branch: "feature", repository: "owner/repo", defaultBranch: "main", pr: 7, base: baseSHA}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("decoded\n%+v\nwant\n%+v", got, want)
+	}
+	g, err := got.Git.git()
+	if err != nil || g.Commit != hash(mergeSHA) || len(g.Ancestry.Hashes()) != 1 || g.PRNumber != 999 {
+		t.Errorf("git %+v, %v", g, err)
+	}
+}
+
+// TestRunRefuses checks decodeRun refuses what memci would not have written.
+func TestRunRefuses(t *testing.T) {
+	data := encodeRun(t, fixtureRun())
+	edit := func(from, to string) []byte {
+		t.Helper()
+		if !bytes.Contains(data, []byte(from)) {
+			t.Fatalf("fixture lacks %q", from)
+		}
+		return bytes.Replace(data, []byte(from), []byte(to), 1)
+	}
+	mutate := func(f func(r *Run)) []byte {
+		r := fixtureRun()
+		f(r)
+		return encodeRun(t, r)
+	}
 	for _, c := range []struct {
 		name string
-		id   *identity
-		want map[string]any // Fields of git; nil value: absent.
+		data []byte
+		err  string
 	}{
-		{"push", &push, map[string]any{"commit_hash": headSHA, "branch_name": "main", "repository": "owner/repo",
-			"base_commit_hash": mergeSHA, "pr_number": nil, "pr_name": nil, "commit_message": "m"}},
-		{"pull request", &pull, map[string]any{"commit_hash": headSHA, "branch_name": "feature", "repository": "owner/repo",
-			"base_commit_hash": baseSHA, "pr_number": "7", "pr_name": "title"}},
-		{"local", nil, map[string]any{"commit_hash": mergeSHA, "branch_name": "spoofed", "pr_number": "999"}},
-	} {
-		out, target, err := rewriteUpload(body, c.id)
-		if err != nil || target != "pico" {
-			t.Fatalf("%s: %q, %v", c.name, target, err)
-		}
-		git := gitOf(t, out)
-		for k, want := range c.want {
-			if got, ok := git[k]; want == nil && ok || want != nil && got != want {
-				t.Errorf("%s: %s = %v, want %v", c.name, k, got, want)
+		{"unknown field", edit(`"version":1,`, `"version":1,"github_context":{},`), "github_context"},
+		{"unknown nested field", edit(`"name":"pico",`, `"name":"pico","token":"x",`), "token"},
+		{"newer version", edit(`"version":1,`, `"version":2,"newer":true,`), "version 2"},
+		{"trailing data", append(bytes.Clone(data), ` {}`...), "after"},
+		{"oversize", append(bytes.Clone(data), bytes.Repeat([]byte(" "), maxRunSize)...), "larger"},
+		{"not an object", []byte(`[]`), "cannot unmarshal"},
+		{"marker", mutate(func(r *Run) { r.Marker = "<!-- x --> @owner <!-- -->" }), "marker"},
+		{"marker quote", mutate(func(r *Run) { r.Marker = `<!-- x" -->` }), "marker"},
+		{"marker not a comment", mutate(func(r *Run) { r.Marker = "## memci" }), "marker"},
+		{"kind", mutate(func(r *Run) { r.Kind = "bytes" }), "kind"},
+		{"top", mutate(func(r *Run) { r.Top = -1 }), "top"},
+		{"target control", mutate(func(r *Run) { r.Targets[0].Name = "pi\nco" }), "control"},
+		{"target empty", mutate(func(r *Run) { r.Targets[0].Name = "" }), "name"},
+		{"target long", mutate(func(r *Run) { r.Targets[0].Name = strings.Repeat("x", maxTargetName+1) }), "name"},
+		{"duplicate target", mutate(func(r *Run) { r.Targets[1].Name = "pico" }), "two targets"},
+		{"many targets", mutate(func(r *Run) {
+			for i := range maxRunTargets {
+				r.Targets = append(r.Targets, TargetRun{Name: "t" + strconv.Itoa(i)})
 			}
-		}
-		if !bytes.Contains(out, []byte(`"entry_point":18446744073709551615`)) {
-			t.Errorf("%s: the analysis did not pass through exactly", c.name)
-		}
-	}
-
-	// Anything memci would not have written is refused.
-	edit := func(from, to string) []byte { return bytes.Replace(body, []byte(from), []byte(to), 1) }
-	for name, bad := range map[string][]byte{
-		"top field":       edit(`{"metadata":`, `{"github_context":{},"metadata":`),
-		"metadata field":  edit(`"target_name":`, `"github_context":{},"target_name":`),
-		"git field":       edit(`"commit_hash":`, `"token":"x","commit_hash":`),
-		"no target":       edit(`"target_name":"pico",`, ``),
-		"target control":  edit(`"target_name":"pico"`, `"target_name":"pi\nco"`),
-		"bad ancestry":    edit(`"ancestry":["`+mergeSHA+`"]`, `"ancestry":["main"]`),
-		"bad base":        edit(`"base_commit_hash":"`+mergeSHA+`"`, `"base_commit_hash":"HEAD~1"`),
-		"analysis list":   edit(`"memory_analysis":{`, `"memory_analysis":[{`),
-		"trailing data":   append(bytes.Clone(body), ` {}`...),
-		"not an object":   []byte(`[]`),
-		"null":            []byte(`null`),
-		"metadata absent": []byte(`{"memory_analysis":{}}`),
+		}), "targets"},
+		{"analysis list", mutate(func(r *Run) { r.Targets[0].MemoryAnalysis = json.RawMessage(`[{}]`) }), "not an object"},
+		{"analysis missing", mutate(func(r *Run) { r.Targets[0].MemoryAnalysis = nil }), "not an object"},
+		{"analysis of no report", mutate(func(r *Run) { r.Targets[1].MemoryAnalysis = json.RawMessage(`{}`) }), "without one"},
+		{"no git", mutate(func(r *Run) { r.Git = nil }), "git"},
+		{"bad commit", mutate(func(r *Run) { r.Git.Commit = "HEAD" }), "commit"},
+		{"bad parent", mutate(func(r *Run) { r.Git.Parent = "HEAD~1" }), "parent"},
+		{"bad ancestry", mutate(func(r *Run) { r.Git.Ancestry = []string{"main"} }), "ancestry"},
+		{"long ancestry", mutate(func(r *Run) {
+			for range membrowse.MaxAncestry {
+				r.Git.Ancestry = append(r.Git.Ancestry, mergeSHA)
+			}
+		}), "ancestry"},
 	} {
-		if _, _, err := rewriteUpload(bad, &push); err == nil {
-			t.Errorf("%s: accepted", name)
+		if _, err := decodeRun(c.data); err == nil || !strings.Contains(err.Error(), c.err) {
+			t.Errorf("%s: error %v, want one saying %q", c.name, err, c.err)
 		}
 	}
-	// Without an identity to impose, the body's commit must still be one.
-	if _, _, err := rewriteUpload(edit(`"commit_hash":"`+mergeSHA+`"`, `"commit_hash":"x"`), nil); err == nil {
-		t.Error("bad commit_hash accepted")
-	}
-}
-
-func metricsBody(t *testing.T) []byte {
-	t.Helper()
-	var m membrowse.MetricsRequest
-	merge, _ := membrowse.ParseHash(mergeSHA)
-	m.Reset("pico", merge)
-	m.Add("BenchmarkAnalyze B/op", "B/op", 0)
-	return m.AppendJSON(nil)
-}
-
-func TestRewriteMetrics(t *testing.T) {
-	body := metricsBody(t)
-	out, target, err := rewriteMetrics(body, &identity{commit: headSHA})
-	if err != nil || target != "pico" || gitOf(t, out)["commit_hash"] != headSHA ||
-		!bytes.Contains(out, []byte(`"BenchmarkAnalyze B/op"`)) {
-		t.Fatalf("%q %v:\n%s", target, err, out)
-	}
-	for name, bad := range map[string][]byte{
-		"top field": bytes.Replace(body, []byte(`{"metadata":`), []byte(`{"x":1,"metadata":`), 1),
-		"git field": bytes.Replace(body, []byte(`"commit_hash":`), []byte(`"branch_name":"main","commit_hash":`), 1),
-		"metrics":   bytes.Replace(body, []byte(`"metrics":{`), []byte(`"metrics":[{`), 1),
-	} {
-		if _, _, err := rewriteMetrics(bad, &identity{commit: headSHA}); err == nil {
-			t.Errorf("%s: accepted", name)
-		}
+	// A run measuring nothing is still a report.
+	if _, err := decodeRun([]byte(`{"version":1,"marker":"<!-- memci -->","base_ref":"","head_ref":"","top":0}`)); err != nil {
+		t.Error(err)
 	}
 }
 
@@ -229,7 +243,7 @@ func (p *portal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 const testKey = "mb-secret-key-0123"
 
-// publishEnv sets the environment of a memci/publish upload step.
+// publishEnv sets the environment of a memci/publish job, its key aside.
 func publishEnv(t *testing.T, event string) {
 	t.Setenv("MEMBROWSE_API_KEY", testKey)
 	t.Setenv("GITHUB_ACTIONS", "true")
@@ -240,35 +254,57 @@ func publishEnv(t *testing.T, event string) {
 	t.Cleanup(func() { retryWaits = waits })
 }
 
-func bodiesDir(t *testing.T) string {
+// published runs memci -publish on r against the portal at api, and returns
+// the comment it wrote, "" for none, what it printed, and its error.
+func published(t *testing.T, r *Run, api string) (comment, log string, err error) {
 	t.Helper()
 	dir := t.TempDir()
-	writeFiles(t, dir, map[string]string{
-		"pico.upload.json": string(uploadBody(t)),
-		"metrics.json":     string(metricsBody(t)),
-		"notes.txt":        "not a body",
-	})
-	return dir
+	cfg := config{publish: filepath.Join(dir, "memci.json"), out: filepath.Join(dir, "comment.md"), membrowseURL: api}
+	if err := writeRun(cfg.publish, r); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	err = publish(cfg, &out)
+	b, rerr := os.ReadFile(cfg.out)
+	if rerr != nil && !os.IsNotExist(rerr) {
+		t.Fatal(rerr)
+	}
+	log = out.String()
+	if strings.Contains(log, testKey) || err != nil && strings.Contains(err.Error(), testKey) {
+		t.Error("the key was printed")
+	}
+	return string(b), log, err
+}
+
+func okPortal(t *testing.T, upload string) (*portal, string) {
+	p := &portal{statuses: map[string][]int{"/upload": {200}, "/metrics": {200}},
+		bodies: map[string]string{"/upload": `{"success": true, "data": ` + upload + `}`,
+			"/metrics": `{"success": true, "data": {"metrics_stored": ["BenchmarkAnalyze B/op"]}}`}}
+	srv := httptest.NewServer(p)
+	t.Cleanup(srv.Close)
+	return p, srv.URL
 }
 
 func TestPublish(t *testing.T) {
-	p := &portal{
-		statuses: map[string][]int{"/upload": {503, 200}, "/metrics": {200}},
-		bodies: map[string]string{
-			"/upload": `{"success": true, "data": {"comparison_url": "https://membrowse.com/c/1",
-				"alerts": {"budgets": [{"budget_name": "flash\n::error::forged", "exceeded_regions": ["FLASH"]}]}}}`,
-			"/metrics": `{"success": true, "data": {"metrics_stored": ["BenchmarkAnalyze B/op"]}}`,
-		},
-	}
+	p := &portal{statuses: map[string][]int{"/upload": {503, 200}, "/metrics": {200}}}
 	srv := httptest.NewServer(p)
 	defer srv.Close()
+	comparison := srv.URL + "/acme/fw/compare?head=" + headSHA + "&base=" + baseSHA
+	p.bodies = map[string]string{
+		"/upload": `{"success": true, "data": {"comparison_url": "` + comparison + `",
+			"alerts": {"budgets": [{"budget_name": "flash\n::error::forged", "exceeded_regions": ["FLASH"]}]}}}`,
+		"/metrics": `{"success": true, "data": {"metrics_stored": ["BenchmarkAnalyze B/op"]}}`,
+	}
 	publishEnv(t, runEvent(t, "pull_request", "owner/repo", pr(7)))
 
-	var out bytes.Buffer
-	if err := publish(config{membrowseUpload: bodiesDir(t), membrowseURL: srv.URL}, &out); err != nil {
-		t.Fatalf("%v\n%s", err, out.String())
+	comment, log, err := published(t, fixtureRun(), srv.URL)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, log)
 	}
-	t.Logf("\n%s", out.String())
+	t.Logf("\n%s\n%s", log, comment)
+	if !strings.HasPrefix(comment, defaultMarker+"\n") || !strings.Contains(comment, "**MemBrowse:** [<code>pico</code>]("+comparison+")") {
+		t.Errorf("the comment does not link the report:\n%s", comment)
+	}
 	if len(p.reqs) != 3 || p.reqs[0].URL.Path != "/upload" || p.reqs[1].URL.Path != "/upload" || p.reqs[2].URL.Path != "/metrics" {
 		t.Fatalf("%d requests; want /upload refused once, then /upload and /metrics", len(p.reqs))
 	}
@@ -280,67 +316,125 @@ func TestPublish(t *testing.T) {
 			t.Errorf("request %d filed under %v, want the event's head %s", i, c, headSHA)
 		}
 	}
-	if g := gitOf(t, p.got[1]); g["pr_number"] != "7" || g["base_commit_hash"] != baseSHA || g["repository"] != "owner/repo" {
-		t.Errorf("upload git: %v", g)
+	if !bytes.Contains(p.got[1], []byte(`"target_name":"pico"`)) || !bytes.Contains(p.got[2], []byte(`"BenchmarkAnalyze B/op"`)) {
+		t.Errorf("bodies:\n%s\n%s", p.got[1], p.got[2])
 	}
-	text := out.String()
-	if strings.Contains(text, testKey) {
-		t.Error("the key was printed")
+	if !strings.Contains(log, comparison) || !strings.Contains(log, "trying again") {
+		t.Errorf("output does not report the retry and the upload:\n%s", log)
 	}
-	if !strings.Contains(text, "https://membrowse.com/c/1") || !strings.Contains(text, "trying again") {
-		t.Errorf("output does not report the retry and the upload:\n%s", text)
-	}
-	for _, line := range strings.Split(text, "\n") {
+	for _, line := range strings.Split(log, "\n") {
 		if strings.HasPrefix(line, "::") && !strings.HasPrefix(line, "::warning::MemBrowse budget ") {
 			t.Errorf("the portal's text made a workflow command: %q", line)
 		}
 	}
 }
 
-// TestPublishRefuses checks every refusal happens before the key is sent.
+// TestUploadIdentity checks an upload is filed under the event's identity,
+// not the one the run claims, unless memci runs outside GitHub Actions.
+func TestUploadIdentity(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		event func(t *testing.T)
+		want  map[string]any // Fields of git; nil value: absent.
+	}{
+		{"push", func(t *testing.T) { publishEnv(t, runEvent(t, "push", "owner/repo")) },
+			map[string]any{"commit_hash": headSHA, "branch_name": "feature", "repository": "owner/repo",
+				"base_commit_hash": mergeSHA, "pr_number": nil, "pr_name": nil, "commit_message": "m"}},
+		{"pull request", func(t *testing.T) { publishEnv(t, runEvent(t, "pull_request", "owner/repo", pr(7))) },
+			map[string]any{"commit_hash": headSHA, "branch_name": "feature", "repository": "owner/repo",
+				"base_commit_hash": baseSHA, "pr_number": "7", "pr_name": "title"}},
+		{"local", func(t *testing.T) {
+			publishEnv(t, "")
+			t.Setenv("GITHUB_ACTIONS", "")
+			t.Setenv("GITHUB_EVENT_NAME", "")
+		}, map[string]any{"commit_hash": mergeSHA, "branch_name": "spoofed", "pr_number": "999"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p, api := okPortal(t, `{}`)
+			c.event(t)
+			if _, log, err := published(t, fixtureRun(), api); err != nil || len(p.got) != 2 {
+				t.Fatalf("%d requests, %v\n%s", len(p.got), err, log)
+			}
+			git := gitOf(t, p.got[0])
+			for k, want := range c.want {
+				if got, ok := git[k]; want == nil && ok || want != nil && got != want {
+					t.Errorf("%s = %v, want %v", k, got, want)
+				}
+			}
+			if !bytes.Contains(p.got[0], []byte(`"entry_point":18446744073709551615`)) {
+				t.Errorf("the analysis did not pass through exactly:\n%s", p.got[0])
+			}
+		})
+	}
+}
+
+func gitOf(t *testing.T, body []byte) map[string]any {
+	t.Helper()
+	var doc struct {
+		Metadata struct {
+			Git map[string]any `json:"git"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		t.Fatal(err)
+	}
+	return doc.Metadata.Git
+}
+
+// TestPublishRefuses checks every refusal to upload happens before the key is
+// sent, and leaves the report to post.
 func TestPublishRefuses(t *testing.T) {
 	for _, c := range []struct {
 		name  string
-		setup func(t *testing.T, dir string)
-		err   string
+		setup func(t *testing.T)
+		err   string // "" for none.
 	}{
-		{name: "fork", setup: func(t *testing.T, dir string) {
+		{name: "fork", setup: func(t *testing.T) {
 			t.Setenv("GITHUB_EVENT_PATH", runEvent(t, "pull_request", "stranger/repo", pr(7)))
 		}, err: "fork"},
-		{name: "measuring job", setup: func(t *testing.T, dir string) { t.Setenv("GITHUB_EVENT_NAME", "pull_request") }, err: "workflow_run"},
-		{name: "no key", setup: func(t *testing.T, dir string) { t.Setenv("MEMBROWSE_API_KEY", "") }, err: "MEMBROWSE_API_KEY"},
-		{name: "link", setup: func(t *testing.T, dir string) {
-			if err := os.Symlink("/etc/passwd", filepath.Join(dir, "x.upload.json")); err != nil {
-				t.Skip(err)
-			}
-		}, err: "plain file"},
-		{name: "forged body", setup: func(t *testing.T, dir string) {
-			writeFiles(t, dir, map[string]string{"x.upload.json": `{"metadata": {"target_name": "x", "github_context": {}}}`})
-		}, err: "github_context"},
+		{name: "measuring job", setup: func(t *testing.T) { t.Setenv("GITHUB_EVENT_NAME", "pull_request") }, err: "workflow_run"},
+		{name: "no key", setup: func(t *testing.T) { t.Setenv("MEMBROWSE_API_KEY", "") }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			p := &portal{statuses: map[string][]int{"/upload": {200}, "/metrics": {200}},
-				bodies: map[string]string{"/upload": `{"success": true}`, "/metrics": `{"success": true}`}}
-			srv := httptest.NewServer(p)
-			defer srv.Close()
+			p, api := okPortal(t, `{}`)
 			publishEnv(t, runEvent(t, "push", "owner/repo"))
-			dir := bodiesDir(t)
-			c.setup(t, dir)
-			var out bytes.Buffer
-			err := publish(config{membrowseUpload: dir, membrowseURL: srv.URL}, &out)
-			if err == nil || !strings.Contains(err.Error(), c.err) {
-				t.Fatalf("error %v, want one saying %q", err, c.err)
+			c.setup(t)
+			comment, _, err := published(t, fixtureRun(), api)
+			if c.err == "" && err != nil || c.err != "" && (err == nil || !strings.Contains(err.Error(), c.err)) {
+				t.Errorf("error %v, want one saying %q", err, c.err)
 			}
-			// A forged body fails alone: the honest ones still go.
-			want := 0
-			if c.name == "forged body" {
-				want = 2
+			if len(p.reqs) != 0 {
+				t.Errorf("%d requests sent", len(p.reqs))
 			}
-			if len(p.reqs) != want {
-				t.Errorf("%d requests sent, want %d", len(p.reqs), want)
+			if !strings.HasPrefix(comment, defaultMarker) || strings.Contains(comment, "MemBrowse") {
+				t.Errorf("comment:\n%s", comment)
 			}
-			if strings.Contains(err.Error()+out.String(), testKey) {
-				t.Error("the key was printed")
+		})
+	}
+}
+
+// TestPublishUnreadable checks a memci.json that does not read is neither
+// uploaded nor rendered.
+func TestPublishUnreadable(t *testing.T) {
+	for name, setup := range map[string]func(path string) error{
+		"link": func(path string) error { return os.Symlink("/etc/passwd", path) },
+		"forged": func(path string) error {
+			return os.WriteFile(path, bytes.Replace(encodeRun(t, fixtureRun()), []byte(`"name":"pico",`), []byte(`"name":"pico","token":"x",`), 1), 0o644)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, api := okPortal(t, `{}`)
+			publishEnv(t, runEvent(t, "push", "owner/repo"))
+			dir := t.TempDir()
+			cfg := config{publish: filepath.Join(dir, "memci.json"), out: filepath.Join(dir, "comment.md"), membrowseURL: api}
+			if err := setup(cfg.publish); err != nil {
+				t.Skip(err)
+			}
+			if err := publish(cfg, io.Discard); err == nil {
+				t.Error("published")
+			}
+			if _, err := os.Stat(cfg.out); !os.IsNotExist(err) || len(p.reqs) != 0 {
+				t.Errorf("wrote a comment (%v) or sent %d requests", err, len(p.reqs))
 			}
 		})
 	}
@@ -360,16 +454,190 @@ func TestPublishPortalErrors(t *testing.T) {
 			bodies: map[string]string{"/upload": `{"success": false, "error": "bad target"}`}}
 		srv := httptest.NewServer(p)
 		publishEnv(t, runEvent(t, "push", "owner/repo"))
-		dir := t.TempDir()
-		writeFiles(t, dir, map[string]string{"pico.upload.json": string(uploadBody(t))})
-		var out bytes.Buffer
-		err := publish(config{membrowseUpload: dir, membrowseURL: srv.URL}, &out)
+		r := fixtureRun()
+		r.Bench = nil
+		comment, _, err := published(t, r, srv.URL)
 		srv.Close()
 		if err == nil || !strings.Contains(err.Error(), c.err) || len(p.reqs) != c.tries {
 			t.Errorf("HTTP %d: %v after %d tries, want %q after %d", c.status, err, len(p.reqs), c.err, c.tries)
 		}
-		if strings.Contains(err.Error()+out.String(), testKey) {
-			t.Error("the key was printed")
+		// The report is still posted, without the link.
+		if !strings.HasPrefix(comment, defaultMarker) || strings.Contains(comment, "MemBrowse") {
+			t.Errorf("HTTP %d: comment:\n%s", c.status, comment)
+		}
+	}
+}
+
+// TestPublishLinks checks which of the portal's answers the comment links.
+func TestPublishLinks(t *testing.T) {
+	for _, c := range []struct {
+		name, data, want string
+		warn             bool
+	}{
+		{"deferred", `{"status": "deferred", "reason": "parent_not_yet_available"}`,
+			"\n**MemBrowse:** <code>pico</code> queued until its base commit has a report\n", false},
+		{"elsewhere", `{"comparison_url": "https://membrowse.example/c/1"}`, "", true},
+		{"script", `{"comparison_url": "javascript:alert(1)"}`, "", true},
+		{"no link", `{}`, "", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, api := okPortal(t, c.data)
+			publishEnv(t, runEvent(t, "push", "owner/repo"))
+			comment, log, err := published(t, fixtureRun(), api)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.want == "" && strings.Contains(comment, "MemBrowse") || c.want != "" && !strings.Contains(comment, c.want) {
+				t.Errorf("comment:\n%s\nwant %q", comment, c.want)
+			}
+			if warned := strings.Contains(log, "::warning::"); warned != c.warn {
+				t.Errorf("warned %v:\n%s", warned, log)
+			}
+		})
+	}
+}
+
+func TestBenchMetrics(t *testing.T) {
+	b := &Benchmarks{Module: "example.com/m", Results: []BenchResult{
+		{Package: "example.com/m", Name: "BenchmarkB", BytesHead: ptr(0.0), AllocsHead: ptr(0.0)},
+		{Package: "example.com/m", Name: "Benchmark" + strings.Repeat("X", 100), AllocsHead: ptr(3.0)},
+		{Package: "example.com/m/pkg", Name: "BenchmarkA", BytesBase: ptr(9.0), BytesHead: ptr(11.0), AllocsHead: ptr(1.0)},
+		{Package: "example.com/m/pkg", Name: "BenchmarkGone", BytesBase: ptr(9.0), AllocsBase: ptr(1.0)},
+	}}
+	var log strings.Builder
+	reqs := benchMetrics(b, "fw", membrowse.Hash{1}, &log)
+	if len(reqs) != 1 {
+		t.Fatalf("%d requests", len(reqs))
+	}
+	r := &reqs[0]
+	var names []string
+	for i := range r.Len() {
+		names = append(names, string(r.Metric(i).Name())+"="+string(r.Metric(i).Unit()))
+	}
+	// The name too long for the portal is left out, and so is what the head
+	// did not measure; the rest come in order.
+	want := "BenchmarkB B/op=B/op,BenchmarkB allocs/op=allocs/op,pkg.BenchmarkA B/op=B/op,pkg.BenchmarkA allocs/op=allocs/op"
+	if got := strings.Join(names, ","); got != want {
+		t.Errorf("metrics %s\nwant    %s", got, want)
+	}
+	if v := r.Metric(2).Value; v != 11 {
+		t.Errorf("head's median %v", v)
+	}
+	if r.Target != "fw" || r.Commit != (membrowse.Hash{1}) || !strings.Contains(log.String(), "leaving out") {
+		t.Errorf("target %q commit %v, log %q", r.Target, r.Commit, log.String())
+	}
+
+	// The portal's limit per request splits the metrics.
+	many := &Benchmarks{Module: "m"}
+	for i := range 150 {
+		many.Results = append(many.Results, BenchResult{Package: "m", Name: "Benchmark" + strconv.Itoa(i), BytesHead: ptr(1.0), AllocsHead: ptr(1.0)})
+	}
+	reqs = benchMetrics(many, "fw", membrowse.Hash{}, io.Discard)
+	if len(reqs) != 2 || reqs[0].Len() != membrowse.MaxMetrics || reqs[1].Len() != 300-membrowse.MaxMetrics {
+		t.Errorf("%d requests", len(reqs))
+	}
+	// Metrics are filed under a target: with none, there are none.
+	if reqs := benchMetrics(many, "", membrowse.Hash{}, io.Discard); len(reqs) != 0 {
+		t.Errorf("%d requests without a target", len(reqs))
+	}
+}
+
+func TestPortalLink(t *testing.T) {
+	api, _ := url.Parse("https://api.membrowse.com")
+	for _, c := range []struct {
+		link string
+		ok   bool
+	}{
+		{"https://membrowse.com/acme/fw/compare?head=" + headSHA + "&base=" + baseSHA, true},
+		{"https://api.membrowse.com/c/1", true},
+		{"https://app.membrowse.com/c/1#regions", true},
+		{"https://MEMBROWSE.com/c/1", true},
+		{"http://membrowse.com/c/1", false}, // The API is reached over https.
+		{"https://membrowse.com.example/c/1", false},
+		{"https://evilmembrowse.com/c/1", false},
+		{"https://example.com/?u=https://membrowse.com", false},
+		{"https://user@membrowse.com/c/1", false},
+		{"javascript:alert(1)", false},
+		{"//membrowse.com/c/1", false},
+		{"https://membrowse.com/c/1)[x](https://example.com", false},
+		{"https://membrowse.com/c/<b>", false},
+		{"https://membrowse.com/c/1 x", false},
+		{"https://membrowse.com/c/1\n::error::x", false},
+		{"https://membrowse.com/c/\u00e9", false},
+		{"", false},
+	} {
+		if got, ok := portalLink(c.link, api); ok != c.ok || ok && got != c.link {
+			t.Errorf("portalLink(%q) = %q, %v; want ok %v", c.link, got, ok, c.ok)
+		}
+	}
+	local, _ := url.Parse("http://127.0.0.1:8080")
+	if _, ok := portalLink("http://127.0.0.1:9090/c/1", local); !ok {
+		t.Error("an http API's own host refused")
+	}
+}
+
+// TestRenderInert renders a run whose every string a change could choose
+// is hostile, and checks the report holds none of it as Markdown or HTML.
+func TestRenderInert(t *testing.T) {
+	const evil = "x|y\\|z `@owner` [a](https://evil.example) www.evil.example #1 <!-- --> <b>*_~\n## h"
+	r := fixtureRun()
+	r.Title, r.BaseRef, r.HeadRef = evil, evil, evil
+	r.Kind = "symbol"
+	r.Targets[0].Name = evil
+	r.Targets[0].Mem = false
+	r.Targets[0].Build = evil
+	r.Targets[0].Regions[0].Name = evil
+	r.Targets[0].Changes = append(r.Targets[0].Changes, ChangeRun{Name: evil, Section: evil, Base: 1})
+	r.Targets[1].Name = evil + "2"
+	r.Targets[1].Head = 11
+	r.Targets = append(r.Targets, TargetRun{Name: evil + "3", HeadOnly: true})
+	r.Bench.Module = ""
+	r.Bench.Results = append(r.Bench.Results, BenchResult{Package: evil, Name: evil, AllocsBase: ptr(1.0), AllocsHead: ptr(2.0)})
+	if err := r.check(); err == nil {
+		t.Fatal("a target name with a newline passed")
+	}
+	var b strings.Builder
+	if err := render(&b, r, nil); err != nil {
+		t.Fatal(err)
+	}
+	got := b.String()
+	t.Logf("\n%s", got)
+	// What is left once the character references are gone is markup, and
+	// must be memci's alone.
+	markup := regexp.MustCompile(`&#[0-9]+;`).ReplaceAllString(got, "")
+	for _, bad := range []string{"@owner", "](", "evil.example", "<b>", "## h", "#1", "`", "*_", "~", "\\", "&"} {
+		if strings.Contains(markup, bad) {
+			t.Errorf("the report holds %q", bad)
+		}
+	}
+	if strings.Count(got, "<!--") != 1 || !strings.HasPrefix(got, defaultMarker) {
+		t.Error("the report holds a comment other than its marker")
+	}
+	assertRectangular(t, got)
+	// All of it is shown, as text.
+	text := html.UnescapeString(got)
+	shown := strings.ReplaceAll(evil, "\n", "\uFFFD")
+	if n := strings.Count(text, "<code>"+shown); n < 6 {
+		t.Errorf("the hostile text is shown %d times", n)
+	}
+}
+
+func TestLiteral(t *testing.T) {
+	for _, c := range []struct{ s, want string }{
+		{"pico", "<code>pico</code>"},
+		{"a b", "<code>a b</code>"},
+		{"@o|x", "<code>&#64;o&#124;x</code>"},
+		{"a\nb\x7f", "<code>a\uFFFDb\uFFFD</code>"},
+		{"é\xff", "<code>é\uFFFD</code>"},
+	} {
+		if got := literal(c.s); got != c.want {
+			t.Errorf("literal(%q) = %q, want %q", c.s, got, c.want)
+		}
+	}
+	for c := rune(0x20); c < 0x7f; c++ {
+		s := string(c)
+		if got := literal(s); html.UnescapeString(got) != "<code>"+s+"</code>" {
+			t.Errorf("literal(%q) = %q", s, got)
 		}
 	}
 }

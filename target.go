@@ -22,61 +22,27 @@ type target struct {
 	// Firmware ships an image into scarce RAM; a host binary ships a file whose
 	// .bss is a virtual reservation nobody pays for.
 	Mem bool `json:"mem"`
-	// Membrowse has a MemBrowse upload body made for the target's head build,
-	// written to -membrowse-dir. LD and Defsym describe it, so they need it
-	// set.
+	// Membrowse has the target's head build reported to MemBrowse, by
+	// memci -publish.
 	Membrowse bool `json:"membrowse"`
-	// LD is the linker script whose MEMORY regions a MemBrowse report places
-	// sections in, relative to the checkout unless absolute. Environment
-	// variables are expanded, so a TinyGo target can name
-	// "$TINYGOROOT/targets/nrf52.ld". Without one, regions are inferred from the
-	// binary's segments.
+	// LD is the linker script whose MEMORY regions the report sizes, and a
+	// MemBrowse report places sections in, relative to the checkout unless
+	// absolute. Environment variables are expanded, so a TinyGo target can name
+	// "$TINYGOROOT/targets/nrf52.ld". Without one, a MemBrowse report infers
+	// regions from the binary's segments.
 	LD string `json:"ld"`
 	// Defsym defines symbols the script expects from the linker command line,
 	// as --defsym does: "__flash_size=2048K".
 	Defsym []string `json:"defsym"`
 	// UploadArtifacts names the files of this target kept as workflow
 	// artifacts, copied to -artifacts-dir: "elf" for the base and head
-	// binaries, "bindiff" for bindiff's diff, or "all" for both.
+	// binaries.
 	UploadArtifacts []string `json:"upload_artifacts"`
 
-	artifacts artifactSet // UploadArtifacts, as parseTargets reads it.
+	keepELF bool // UploadArtifacts holds "elf".
 	// headOnly marks a target the base revision's build list does not have:
 	// it is built on the head alone, and there is nothing to compare.
 	headOnly bool
-}
-
-// artifactSet is the set of files upload_artifacts names.
-type artifactSet uint8
-
-const (
-	artifactELF     artifactSet = 1 << iota // elf
-	artifactBindiff                         // bindiff
-	artifactAll     = artifactELF | artifactBindiff
-)
-
-var artifactNames = [...]struct {
-	name string
-	set  artifactSet
-}{{"elf", artifactELF}, {"bindiff", artifactBindiff}, {"all", artifactAll}}
-
-// parseArtifacts reads t's upload_artifacts. A MemBrowse upload body is not
-// among them: the action keeps every one, in the report's artifact.
-func parseArtifacts(t target) (artifactSet, error) {
-	var set artifactSet
-	for _, name := range t.UploadArtifacts {
-		var a artifactSet
-		for _, n := range artifactNames {
-			if n.name == name {
-				a = n.set
-			}
-		}
-		if a == 0 {
-			return 0, fmt.Errorf("target %q: unknown upload_artifacts entry %q; want elf, bindiff or all", t.Name, name)
-		}
-		set |= a
-	}
-	return set, nil
 }
 
 // parseTargets decodes the -targets-json value. An action input can only ever
@@ -102,12 +68,14 @@ func parseTargets(raw string) ([]target, error) {
 			out[i].Name = defaultName(out[i].ELF)
 		}
 		t := &out[i]
-		if !t.Membrowse && (t.LD != "" || len(t.Defsym) > 0) {
-			return nil, fmt.Errorf("target %q: ld and defsym describe a MemBrowse report, which needs \"membrowse\": true", t.Name)
+		if len(t.Defsym) > 0 && t.LD == "" {
+			return nil, fmt.Errorf("target %q: defsym defines symbols of a linker script, and there is no ld", t.Name)
 		}
-		var err error
-		if t.artifacts, err = parseArtifacts(*t); err != nil {
-			return nil, err
+		for _, name := range t.UploadArtifacts {
+			if name != "elf" {
+				return nil, fmt.Errorf("target %q: unknown upload_artifacts entry %q; want elf", t.Name, name)
+			}
+			t.keepELF = true
 		}
 	}
 	if err := uniqueNames(out); err != nil {
@@ -129,6 +97,9 @@ func defaultName(elf string) string {
 func uniqueNames(targets []target) error {
 	seen := make(map[string]bool, len(targets))
 	for _, t := range targets {
+		if !validTargetName(t.Name) {
+			return fmt.Errorf("target name %q: want at most %d bytes and no control character", t.Name, maxTargetName)
+		}
 		if seen[t.Name] {
 			return fmt.Errorf("two targets are both named %q; give at least one an explicit name", t.Name)
 		}
@@ -172,9 +143,8 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// elfPath resolves where a target's binary landed in one checkout. The result
-// is absolute because it is handed to bindiff, which runs in a different
-// directory than memci does.
+// elfPath resolves where a target's binary landed in one checkout, as an
+// absolute path.
 func (t target) elfPath(dir string) string {
 	p := t.ELF
 	if !filepath.IsAbs(p) {
@@ -230,63 +200,4 @@ func stash(src, dst string) error {
 		return err
 	}
 	return out.Close()
-}
-
-// bindiffArgv assembles the bindiff invocation. cfg.bindiff may carry arguments
-// of its own so that a repo can point at an uninstalled copy with
-// "go run ./cmd/bindiff".
-func bindiffArgv(cfg config, t target, oldPath, newPath string) []string {
-	argv := strings.Fields(cfg.bindiff)
-	argv = append(argv, "-json", "-kind="+cfg.kind)
-	if t.Mem {
-		argv = append(argv, "-mem")
-	}
-	return append(argv, "diff", oldPath, newPath)
-}
-
-// totalsTable puts every target's bottom line in one place. It earns its space
-// only when there are several: with one target the headline already carries the
-// number.
-func totalsTable(rows []Row, targets []target) (table, bool) {
-	if len(targets) < 2 {
-		return table{}, false
-	}
-	rows = keep(rows, tolerance{})
-	if len(rows) == 0 {
-		return table{}, false
-	}
-	sortRows(rows)
-	tbl := table{
-		heading: "Totals",
-		item:    "target",
-		format:  humanBytes, rows: rows,
-	}
-	// Putting a file's bytes next to a loadable image is fine as long as the
-	// table admits that is what it is doing. The flags say which row counts
-	// what, and the footer says what the flags mean.
-	for _, r := range rows {
-		if r.Flags != "" {
-			tbl.flags = "flags"
-			tbl.footer = "_`-mem`: counts only the loadable image and `.bss`, usually used for firmware images._"
-			break
-		}
-	}
-	return tbl, true
-}
-
-// targetFlags lists the memci flags a target was measured with, as shown in the
-// totals table.
-func targetFlags(t target) string {
-	if t.Mem {
-		return "`-mem`"
-	}
-	return ""
-}
-
-// commandNote is the build line shown under a target's detail table. Reporting
-// the command itself rather than a reconstruction of its flags means tags,
-// -opt, -ldflags and everything else are covered without plumbing each one
-// through, and it says exactly what was measured.
-func commandNote(t target) string {
-	return "`" + strings.Join(strings.Fields(t.Build), " ") + "`"
 }

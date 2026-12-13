@@ -6,7 +6,8 @@
 //
 // Documents memci sends are written with a [Writer], which appends to a
 // caller-owned buffer and holds no state on the heap: a reused buffer makes
-// encoding allocation-free.
+// encoding allocation-free. A document memci writes for itself to read back,
+// once per run, is encoded with [Encode].
 package jsonx
 
 import (
@@ -46,6 +47,18 @@ func Decode(data []byte, v any, flags Flags) error {
 		return errTrailing
 	}
 	return nil
+}
+
+// Encode encodes v as [json.Marshal] does, but leaves <, > and & as they are,
+// in strings and in a [json.RawMessage] alike: [Decode] reads it back.
+func Encode(v any) ([]byte, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return b.Bytes(), nil
 }
 
 // maxDepth is the deepest nesting a [Writer] tracks commas for.

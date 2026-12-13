@@ -1,13 +1,17 @@
 package main
 
 import (
-	"encoding/json"
+	"html"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/soypat/memci/internal/jsonx"
+	"github.com/soypat/memci/membrowse"
 )
 
 // fixtureConfig is the pipeline pointed at the httpsrv fixture, whose head copy
@@ -24,18 +28,15 @@ func fixtureConfig(t *testing.T) config {
 		testTimeout:  "5m",
 		targets:      ".",
 		kind:         "package",
-		bindiff:      findBindiff(t),
+		marker:       defaultMarker,
 		tolBytes:     8, tolPct: 1,
 		top:          25,
 		failOnGrowth: -1,
 	}
 }
 
-// TestEndToEnd runs the real pipeline -- two go builds, two benchmark runs and
-// a bindiff invocation -- over the httpsrv fixture.
-//
-// It needs bindiff, which memci does not depend on at build time. Point
-// MEMCI_BINDIFF at a copy, or have one on PATH, to run it.
+// TestEndToEnd runs the real pipeline -- two go builds and two benchmark
+// runs -- over the httpsrv fixture.
 func TestEndToEnd(t *testing.T) {
 	if testing.Short() {
 		t.Skip("end to end test builds and benchmarks two checkouts")
@@ -45,35 +46,29 @@ func TestEndToEnd(t *testing.T) {
 	// MemBrowse report or artifacts.
 	cfg.targets = ""
 	cfg.targetsJSON = `[{"name": "httpsrvfixture", "build": "go build -trimpath -buildvcs=false -o srv.elf .", "elf": "srv.elf",
-		"membrowse": true, "upload_artifacts": ["all"]}]`
+		"membrowse": true, "upload_artifacts": ["elf"]}]`
 	cleanELFs(t, cfg, "srv.elf")
-	cfg.membrowseDir = t.TempDir()
 	cfg.artifactsDir = t.TempDir()
 
-	sections, growths, err := measure(cfg)
-	if err != nil {
-		t.Fatal(err)
+	r, report := measureRun(t, cfg)
+	checkMembrowse(t, r, "httpsrvfixture")
+	reqs := benchMetrics(r.Bench, "httpsrvfixture", membrowse.Hash{}, io.Discard)
+	if len(reqs) != 1 || !strings.Contains(string(reqs[0].AppendJSON(nil)), `"BenchmarkGreet allocs/op":{"value":2,"unit":"allocs/op"}`) {
+		t.Errorf("metrics do not carry the head's median allocs/op: %d requests", len(reqs))
 	}
-	checkMembrowseDir(t, cfg.membrowseDir, "httpsrvfixture", `"BenchmarkGreet allocs/op":{"value":2,"unit":"allocs/op"}`)
-	// The artifacts are the binaries measured and their diff.
-	arts := checkArtifacts(t, filepath.Join(cfg.artifactsDir, "httpsrvfixture"), "base-srv.elf", "head-srv.elf", "bindiff.json")
-	if !json.Valid(arts["bindiff.json"]) || string(arts["base-srv.elf"]) == string(arts["head-srv.elf"]) {
-		t.Error("artifacts are not the diff of two different builds")
+	// The artifacts are the binaries measured.
+	arts := checkArtifacts(t, filepath.Join(cfg.artifactsDir, "httpsrvfixture"), "base-srv.elf", "head-srv.elf")
+	if string(arts["base-srv.elf"]) == string(arts["head-srv.elf"]) {
+		t.Error("artifacts are not two different builds")
 	}
-	if len(growths) != 1 || growths[0].target != "httpsrvfixture" {
-		t.Fatalf("growths = %v, want one httpsrvfixture entry", growths)
+	if len(r.Targets) != 1 || r.Targets[0].Name != "httpsrvfixture" {
+		t.Fatalf("targets = %+v, want one httpsrvfixture", r.Targets)
 	}
-	if growths[0].bytes <= 0 {
-		t.Errorf("growth = %d bytes; head links in encoding/json so it must be larger", growths[0].bytes)
+	if g := growth(r, 0); g <= 0 {
+		t.Errorf("growth = %d bytes; head links in encoding/json so it must be larger", g)
 	}
 
-	var b strings.Builder
-	if err := render(&b, defaultMarker, "Report", "", sections); err != nil {
-		t.Fatal(err)
-	}
-	got := b.String()
-	t.Log("\n" + got)
-
+	got := html.UnescapeString(report)
 	for _, want := range []string{
 		"encoding/json",  // Only head imports it, so it is a new package.
 		"BenchmarkGreet", // 1 -> 2 allocs/op.
@@ -90,7 +85,7 @@ func TestEndToEnd(t *testing.T) {
 		t.Errorf("a single target produced a totals table:\n%s", got)
 	}
 	// The build line is the report's record of exactly what was measured.
-	if !strings.Contains(got, "`go build -trimpath -buildvcs=false") {
+	if !strings.Contains(got, "<code>go build -trimpath -buildvcs=false") {
 		t.Errorf("report does not show the build command:\n%s", got)
 	}
 
@@ -99,7 +94,7 @@ func TestEndToEnd(t *testing.T) {
 	if strings.Contains(got, "BenchmarkStable") {
 		t.Errorf("an unchanged benchmark appeared in the report:\n%s", got)
 	}
-	assertRectangular(t, got)
+	assertRectangular(t, report)
 }
 
 // TestEndToEndNoChange compares the base fixture against itself. Two builds of
@@ -112,19 +107,12 @@ func TestEndToEndNoChange(t *testing.T) {
 	cfg := fixtureConfig(t)
 	cfg.headDir = cfg.baseDir
 
-	sections, growths, err := measure(cfg)
-	if err != nil {
-		t.Fatal(err)
+	r, report := measureRun(t, cfg)
+	if g := growth(r, 0); g != 0 {
+		t.Errorf("growth = %d bytes comparing a tree against itself; the build is not reproducible", g)
 	}
-	if growths[0].bytes != 0 {
-		t.Errorf("growth = %d bytes comparing a tree against itself; the build is not reproducible", growths[0].bytes)
-	}
-	var b strings.Builder
-	if err := render(&b, defaultMarker, "Report", "", sections); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(b.String(), "| base | head |") {
-		t.Errorf("comparing a tree against itself produced tables:\n%s", b.String())
+	if strings.Contains(report, "| base | head |") {
+		t.Errorf("comparing a tree against itself produced tables:\n%s", report)
 	}
 }
 
@@ -144,44 +132,35 @@ func TestEndToEndJSONTargets(t *testing.T) {
 	]`
 	cleanELFs(t, cfg, "plain.elf", "stripped.elf")
 
-	sections, growths, err := measure(cfg)
-	if err != nil {
-		t.Fatal(err)
+	r, report := measureRun(t, cfg)
+	if len(r.Targets) != 2 || r.Targets[0].Name != "plain" || r.Targets[1].Name != "stripped" {
+		t.Fatalf("targets = %+v, want plain then stripped in listed order", r.Targets)
 	}
-	if len(growths) != 2 || growths[0].target != "plain" || growths[1].target != "stripped" {
-		t.Fatalf("growths = %v, want plain then stripped in listed order", growths)
-	}
-	for _, g := range growths {
-		if g.bytes <= 0 {
-			t.Errorf("%s growth = %d bytes; head links in encoding/json so it must be larger", g.target, g.bytes)
+	for i, tr := range r.Targets {
+		if g := growth(r, i); g <= 0 {
+			t.Errorf("%s growth = %d bytes; head links in encoding/json so it must be larger", tr.Name, g)
 		}
 	}
 
-	var b strings.Builder
-	if err := render(&b, defaultMarker, "Report", "", sections); err != nil {
-		t.Fatal(err)
-	}
-	got := b.String()
-	t.Log("\n" + got)
-
+	got := html.UnescapeString(report)
 	for _, want := range []string{
-		"**Totals**",                // Two targets earn the side by side table,
-		"| plain |", "| stripped |", // one row each.
-		"| stripped | `-mem` |",                                              // Which says what it is counting, since they differ.
-		"_`-mem`: counts only the loadable image and `.bss`",                 // And what that means.
-		"`go build -trimpath -buildvcs=false -ldflags=-w -o stripped.elf .`", // The exact build line.
-		"Binary size: `plain` +",                                             // The headline carries both.
+		"**Totals**",                                          // Two targets earn the side by side table,
+		"| <code>plain</code> |", "| <code>stripped</code> |", // one row each.
+		"| <code>stripped</code> | `-mem` |",                                            // Which says what it is counting, since they differ.
+		"_`-mem`: counts only the loadable image and `.bss`",                            // And what that means.
+		"<code>go build -trimpath -buildvcs=false -ldflags=-w -o stripped.elf .</code>", // The exact build line.
+		"Binary size: <code>plain</code> +",                                             // The headline carries both.
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("report is missing %q:\n%s", want, got)
 		}
 	}
-	assertRectangular(t, got)
+	assertRectangular(t, report)
 }
 
 // TestJSONTargetsBuildInBothCheckouts pins the trap the two builds share: they
 // run the same command, so the head build must not land on the base binary
-// before bindiff has read it.
+// before it is analyzed.
 func TestJSONTargetsBuildInBothCheckouts(t *testing.T) {
 	if testing.Short() {
 		t.Skip("end to end test builds two checkouts")
@@ -192,14 +171,11 @@ func TestJSONTargetsBuildInBothCheckouts(t *testing.T) {
 	cfg.targetsJSON = `[{"name": "srv", "build": "go build -trimpath -buildvcs=false -o srv.elf .", "elf": "srv.elf"}]`
 	cleanELFs(t, cfg, "srv.elf")
 
-	_, growths, err := measure(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	r, _ := measureRun(t, cfg)
 	// If the head build had overwritten the base one, the diff would be of a
 	// binary against itself and report no change at all.
-	if len(growths) != 1 || growths[0].bytes == 0 {
-		t.Fatalf("growths = %v; the two checkouts differ so the size must too", growths)
+	if len(r.Targets) != 1 || growth(r, 0) == 0 {
+		t.Fatalf("targets = %+v; the two checkouts differ so the size must too", r.Targets)
 	}
 }
 
@@ -239,12 +215,9 @@ func TestJSONTargetsUnflaggedWorktree(t *testing.T) {
 	git("commit", "-qm", "base")
 	git("worktree", "add", "-q", "--detach", cfg.baseDir, "HEAD")
 
-	_, growths, err := measure(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(growths) != 1 || growths[0].bytes != 0 {
-		t.Fatalf("growths = %v; same commit in a clone and a worktree must build identical", growths)
+	r, _ := measureRun(t, cfg)
+	if len(r.Targets) != 1 || growth(r, 0) != 0 {
+		t.Fatalf("targets = %+v; same commit in a clone and a worktree must build identical", r.Targets)
 	}
 }
 
@@ -265,13 +238,12 @@ func TestEndToEndHeadOnly(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	const srv = `{"name": "srv", "build": "go build -o srv.elf .", "elf": "srv.elf", "upload_artifacts": ["all"]}`
+	const srv = `{"name": "srv", "build": "go build -o srv.elf .", "elf": "srv.elf", "upload_artifacts": ["elf"]}`
 	writeFiles(t, cfg.baseDir, map[string]string{"memci.json": "[" + srv + "]"})
 	writeFiles(t, cfg.headDir, map[string]string{"memci.json": "[" + srv + `,
-		{"name": "fresh", "build": "go build -o fresh.elf .", "elf": "fresh.elf", "membrowse": true, "upload_artifacts": ["all"]}]`})
+		{"name": "fresh", "build": "go build -o fresh.elf .", "elf": "fresh.elf", "membrowse": true, "upload_artifacts": ["elf"]}]`})
 	cfg.targetsJSON = "memci.json"
 	cfg.artifactsDir = t.TempDir()
-	cfg.membrowseDir = t.TempDir()
 	for _, dir := range []string{cfg.baseDir, cfg.headDir} {
 		for _, c := range [][]string{{"git", "init", "-q"}, {"git", "add", "."},
 			{"git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "fixture"}} {
@@ -281,41 +253,56 @@ func TestEndToEndHeadOnly(t *testing.T) {
 		}
 	}
 
-	sections, growths, err := measure(cfg)
-	if err != nil {
-		t.Fatal(err)
+	r, report := measureRun(t, cfg)
+	if len(r.Targets) != 2 || r.Targets[0].Name != "srv" || growth(r, 0) <= 0 || !r.Targets[1].HeadOnly {
+		t.Errorf("targets = %+v, want srv compared and grown, and fresh new", r.Targets)
 	}
-	if len(growths) != 1 || growths[0].target != "srv" || growths[0].bytes <= 0 {
-		t.Errorf("growths = %v, want srv alone, grown", growths)
-	}
-	var b strings.Builder
-	if err := render(&b, defaultMarker, "Report", "", sections); err != nil {
-		t.Fatal(err)
-	}
-	got := b.String()
-	t.Log("\n" + got)
-	if !strings.Contains(got, "New in `pr`'s build list, so not compared: `fresh`.") ||
-		!strings.Contains(got, "Binary size `srv` +") && !strings.Contains(got, "Binary size +") {
+	got := html.UnescapeString(report)
+	if !strings.Contains(got, "New in <code>pr</code>'s build list, so not compared: <code>fresh</code>.") ||
+		!strings.Contains(got, "Binary size +") {
 		t.Errorf("report does not compare srv and name fresh:\n%s", got)
 	}
-	checkArtifacts(t, filepath.Join(cfg.artifactsDir, "srv"), "base-srv.elf", "head-srv.elf", "bindiff.json")
-	// Nothing on the base to keep or diff; the report is the head's in full.
+	checkArtifacts(t, filepath.Join(cfg.artifactsDir, "srv"), "base-srv.elf", "head-srv.elf")
+	// Nothing on the base to keep; the report is the head's in full.
 	checkArtifacts(t, filepath.Join(cfg.artifactsDir, "fresh"), "head-fresh.elf")
-	checkArtifacts(t, cfg.membrowseDir, "fresh.upload.json")
-	body, err := os.ReadFile(filepath.Join(cfg.membrowseDir, "fresh.upload.json"))
+	checkMembrowse(t, r, "fresh")
+	if r.Targets[1].Identical {
+		t.Error("a target new on the head was reported identical to its base")
+	}
+}
+
+// measureRun measures cfg, and returns what it measured and its report,
+// checking both survive memci.json: what publish reads renders the same.
+func measureRun(t *testing.T, cfg config) (*Run, string) {
+	t.Helper()
+	r, err := measure(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var up struct {
-		Metadata struct {
-			Identical bool `json:"identical"`
-		} `json:"metadata"`
-		Analysis json.RawMessage `json:"memory_analysis"`
+	data, err := jsonx.Encode(r)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := json.Unmarshal(body, &up); err != nil || up.Metadata.Identical || len(up.Analysis) == 0 {
-		t.Errorf("fresh's upload body: %v %+v", err, up)
+	read, err := decodeRun(data)
+	if err != nil {
+		t.Fatal(err)
 	}
+	var want, got strings.Builder
+	if err := render(&want, r, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := render(&got, read, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got.String() != want.String() {
+		t.Errorf("memci.json renders\n%s\nwhere the run renders\n%s", got.String(), want.String())
+	}
+	t.Logf("%d bytes of memci.json:\n%s", len(data), want.String())
+	return read, want.String()
 }
+
+// growth is how many bytes the i'th target grew by.
+func growth(r *Run, i int) int64 { return r.Targets[i].Head - r.Targets[i].Base }
 
 // checkArtifacts fails unless dir holds exactly the files named, and returns
 // their contents.
@@ -338,18 +325,6 @@ func checkArtifacts(t *testing.T, dir string, names ...string) map[string][]byte
 		t.Errorf("%s holds %q, want %q", dir, got, names)
 	}
 	return files
-}
-
-func findBindiff(t *testing.T) string {
-	t.Helper()
-	if cmd := os.Getenv("MEMCI_BINDIFF"); cmd != "" {
-		return cmd
-	}
-	path, err := exec.LookPath("bindiff")
-	if err != nil {
-		t.Skip("bindiff not found; set MEMCI_BINDIFF or install github.com/soypat/tinyboot/cmd/bindiff")
-	}
-	return path
 }
 
 // cleanELFs removes binaries a build command left in the fixture checkouts. In

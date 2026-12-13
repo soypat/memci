@@ -2,13 +2,11 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
-	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,58 +16,64 @@ import (
 	"github.com/soypat/memci/membrowse"
 )
 
-// This file is memci -membrowse-upload DIR: it sends the MemBrowse request
-// bodies a measuring run wrote to -membrowse-dir. memci/publish runs it in a
-// workflow_run job, after the measuring job is done. That job ran PR code and
-// produced DIR, so everything in it is data from an untrusted source:
+// This file is memci -publish FILE: it renders the report of the run in FILE,
+// a memci.json -data wrote, and with MEMBROWSE_API_KEY set uploads the run's
+// MemBrowse reports and benchmark metrics first, linking each report. It is
+// memci/publish's job, a workflow_run job that runs after the measuring job is
+// done. That job ran PR code and wrote FILE, so everything in it is data from
+// an untrusted source:
 //
+//   - decodeRun bounds and checks it, and the report renders its strings as
+//     text, never as Markdown.
 //   - The API key is read from MEMBROWSE_API_KEY alone, never a flag, and is
 //     never printed.
-//   - In GitHub Actions it runs from a workflow_run job only, and refuses a run
-//     from a fork: the project's key does not vouch for a stranger's build.
-//   - Which commit, branch and pull request a body is filed under comes from
-//     the event GitHub wrote, not from the body.
-//   - A body holds the fields upload.md documents and nothing else, in files
-//     of bounded number and size.
+//   - In GitHub Actions it uploads from a workflow_run job only, and refuses a
+//     run from a fork: the project's key does not vouch for a stranger's build.
+//   - Which commit, branch and pull request an upload is filed under comes
+//     from the event GitHub wrote, not from FILE.
+//   - The bodies are memci's own, built from the run's typed fields.
+//
+// A link the portal sends is kept only if it is a plain URL on the portal's
+// own domain, so the report, posted as the repository, links nowhere else.
 
-const (
-	maxUploadFiles = 256
-	maxUploadSize  = 64 << 20
-	maxResponse    = 1 << 20
-	maxTargetName  = 256
-)
+const maxResponse = 1 << 20
 
 // retryWaits are the pauses between tries of a request the portal could not
 // take yet, as the membrowse CLI makes them.
 var retryWaits = []time.Duration{10 * time.Second, 30 * time.Second, 60 * time.Second, 120 * time.Second}
 
-// Fields of the request bodies, as local/upload.md and local/metrics.md
-// document them.
-var (
-	uploadKeys      = []string{"metadata", "memory_analysis"}
-	uploadMetaKeys  = []string{"target_name", "analysis_version", "identical", "build_failed", "git"}
-	uploadGitKeys   = []string{"commit_hash", "commit_message", "commit_timestamp", "base_commit_hash", "branch_name", "repository", "default_branch", "author_name", "author_email", "pr_number", "pr_name", "tags", "ancestry"}
-	metricsKeys     = []string{"metadata", "metrics"}
-	metricsMetaKeys = []string{"target_name", "git"}
-	metricsGitKeys  = []string{"commit_hash"}
-)
-
-// identity is what a body is filed under at the portal.
+// identity is what an upload is filed under at the portal.
 type identity struct {
-	commit        string
+	commit        membrowse.Hash
 	branch        string
 	repository    string
 	defaultBranch string
-	pr            int    // 0: not a pull request.
-	base          string // The pull request's base commit; "" keeps the body's.
+	pr            int            // 0: not a pull request.
+	base          membrowse.Hash // The pull request's base commit; zero keeps the run's.
 }
 
-// runIdentity reads the identity of the run that wrote the bodies from the
+// apply files g under id.
+func (id *identity) apply(g *membrowse.Git) {
+	g.Commit = id.commit
+	g.Repository = id.repository
+	if id.branch != "" {
+		g.Branch = id.branch
+	}
+	if id.defaultBranch != "" {
+		g.DefaultBranch = id.defaultBranch
+	}
+	if !id.base.IsZero() {
+		g.Parent = id.base
+	}
+	g.PRNumber = id.pr // A report names a pull request only with its number.
+}
+
+// runIdentity reads the identity of the run that wrote memci.json from the
 // workflow_run event at path. It refuses a run from a fork, and a run of an
 // event other than push and pull_request.
 //
 // A pull request run measured GitHub's merge of the head into the base, so its
-// bodies are filed under the head commit with the base as their parent, which
+// uploads are filed under the head commit with the base as their parent, which
 // is how the portal compares a pull request.
 func runIdentity(path string) (identity, error) {
 	data, err := os.ReadFile(path)
@@ -113,7 +117,7 @@ func runIdentity(path string) (identity, error) {
 		return identity{}, fmt.Errorf("workflow_run head_sha: %w", err)
 	}
 	id := identity{
-		commit:        head.String(),
+		commit:        head,
 		branch:        run.HeadBranch,
 		repository:    ev.Repository.FullName,
 		defaultBranch: ev.Repository.DefaultBranch,
@@ -122,315 +126,204 @@ func runIdentity(path string) (identity, error) {
 		pr := &run.PullRequests[0]
 		id.pr = pr.Number
 		if base, err := membrowse.ParseHash(pr.Base.SHA); err == nil {
-			id.base = base.String()
+			id.base = base
 		}
 	}
 	return id, nil
 }
 
-// object decodes data as a JSON object holding no key outside allowed.
-func object(data []byte, what string, allowed []string) (map[string]json.RawMessage, error) {
-	var obj map[string]json.RawMessage
-	if err := jsonx.Decode(data, &obj, 0); err != nil {
-		return nil, fmt.Errorf("%s: %w", what, err)
-	}
-	if obj == nil {
-		return nil, fmt.Errorf("%s: not an object", what)
-	}
-	for k := range obj {
-		if !slices.Contains(allowed, k) {
-			return nil, fmt.Errorf("%s: unexpected field %q", what, k)
-		}
-	}
-	return obj, nil
-}
-
-// targetName returns the target_name of metadata, checked to be one memci
-// could have written.
-func targetName(meta map[string]json.RawMessage) (string, error) {
-	var name string
-	if err := json.Unmarshal(meta["target_name"], &name); err != nil || name == "" || len(name) > maxTargetName {
-		return "", errors.New("metadata: target_name missing or not a short string")
-	}
-	for _, r := range name {
-		if r < ' ' || r == 0x7f {
-			return "", errors.New("metadata: target_name holds a control character")
-		}
-	}
-	return name, nil
-}
-
-// isObject reports whether raw is a JSON object.
-func isObject(raw json.RawMessage) bool {
-	var obj map[string]json.RawMessage
-	return jsonx.Decode(raw, &obj, 0) == nil && obj != nil
-}
-
-// isHash reports whether raw is a JSON string holding a commit hash.
-func isHash(raw json.RawMessage) bool {
-	var s string
-	if json.Unmarshal(raw, &s) != nil {
-		return false
-	}
-	_, err := membrowse.ParseHash(s)
-	return err == nil
-}
-
-func setString(obj map[string]json.RawMessage, key, value string) {
-	b, _ := json.Marshal(value)
-	obj[key] = b
-}
-
-// rewriteUpload checks an /upload body and, with id, files it under id. It
-// returns the body to send and its target's name.
-func rewriteUpload(body []byte, id *identity) ([]byte, string, error) {
-	top, err := object(body, "upload body", uploadKeys)
+// publish renders the report of the run in cfg.publish to cfg.out, after
+// uploading it to MemBrowse if MEMBROWSE_API_KEY is set. A failed upload
+// still leaves the report written, without its link, and is returned.
+func publish(cfg config, log io.Writer) error {
+	r, err := readRun(cfg.publish)
 	if err != nil {
-		return nil, "", err
+		return err
 	}
-	meta, err := object(top["metadata"], "metadata", uploadMetaKeys)
-	if err != nil {
-		return nil, "", err
-	}
-	target, err := targetName(meta)
-	if err != nil {
-		return nil, "", err
-	}
-	gitRaw := meta["git"]
-	if gitRaw == nil {
-		gitRaw = json.RawMessage("{}")
-	}
-	git, err := object(gitRaw, "metadata.git", uploadGitKeys)
-	if err != nil {
-		return nil, "", err
-	}
-	if id != nil {
-		setString(git, "commit_hash", id.commit)
-		setString(git, "repository", id.repository)
-		if id.branch != "" {
-			setString(git, "branch_name", id.branch)
-		}
-		if id.defaultBranch != "" {
-			setString(git, "default_branch", id.defaultBranch)
-		}
-		if id.base != "" {
-			setString(git, "base_commit_hash", id.base)
-		}
-		if id.pr > 0 {
-			setString(git, "pr_number", strconv.Itoa(id.pr))
-		} else {
-			delete(git, "pr_number")
-			delete(git, "pr_name")
-		}
-	}
-	if !isHash(git["commit_hash"]) {
-		return nil, "", errors.New("metadata.git: commit_hash missing or not a commit hash")
-	}
-	if b, ok := git["base_commit_hash"]; ok && string(b) != "null" && !isHash(b) {
-		return nil, "", errors.New("metadata.git: base_commit_hash is not a commit hash")
-	}
-	if b, ok := git["ancestry"]; ok {
-		var hashes []json.RawMessage
-		if err := json.Unmarshal(b, &hashes); err != nil || len(hashes) > membrowse.MaxAncestry ||
-			slices.ContainsFunc(hashes, func(h json.RawMessage) bool { return !isHash(h) }) {
-			return nil, "", errors.New("metadata.git: ancestry is not a list of commit hashes")
-		}
-	}
-	if ma, ok := top["memory_analysis"]; ok && !isObject(ma) {
-		return nil, "", errors.New("memory_analysis: not an object")
-	}
-	if meta["git"], err = json.Marshal(git); err != nil {
-		return nil, "", err
-	}
-	if top["metadata"], err = json.Marshal(meta); err != nil {
-		return nil, "", err
-	}
-	// Values not rewritten pass through as they were: a raw message keeps an
-	// address too large for a float64 exact.
-	out, err := json.Marshal(top)
-	return out, target, err
-}
-
-// rewriteMetrics checks a /metrics body and, with id, files it under id's
-// commit. It returns the body to send and its target's name.
-func rewriteMetrics(body []byte, id *identity) ([]byte, string, error) {
-	top, err := object(body, "metrics body", metricsKeys)
-	if err != nil {
-		return nil, "", err
-	}
-	meta, err := object(top["metadata"], "metadata", metricsMetaKeys)
-	if err != nil {
-		return nil, "", err
-	}
-	target, err := targetName(meta)
-	if err != nil {
-		return nil, "", err
-	}
-	git, err := object(meta["git"], "metadata.git", metricsGitKeys)
-	if err != nil {
-		return nil, "", err
-	}
-	if id != nil {
-		setString(git, "commit_hash", id.commit)
-	}
-	if !isHash(git["commit_hash"]) {
-		return nil, "", errors.New("metadata.git: commit_hash missing or not a commit hash")
-	}
-	if !isObject(top["metrics"]) {
-		return nil, "", errors.New("metrics: not an object")
-	}
-	if meta["git"], err = json.Marshal(git); err != nil {
-		return nil, "", err
-	}
-	if top["metadata"], err = json.Marshal(meta); err != nil {
-		return nil, "", err
-	}
-	out, err := json.Marshal(top)
-	return out, target, err
-}
-
-// uploadFile is one body to send.
-type uploadFile struct {
-	path    string
-	metrics bool // POST /metrics rather than /upload.
-}
-
-// uploadFiles lists the bodies in dir: <target>.upload.json and metrics*.json,
-// uploads first. It refuses anything that is not a plain file of bounded size.
-func uploadFiles(dir string) ([]uploadFile, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	var uploads, metrics []uploadFile
-	for _, e := range entries {
-		name := e.Name()
-		isUpload := strings.HasSuffix(name, ".upload.json")
-		isMetrics := strings.HasPrefix(name, "metrics") && strings.HasSuffix(name, ".json")
-		if !isUpload && !isMetrics {
-			continue
-		}
-		info, err := e.Info() // Lstat: a link is not followed.
+	var links map[string]string
+	var errs []error
+	if key := os.Getenv("MEMBROWSE_API_KEY"); key != "" {
+		links, err = upload(cfg, r, key, log)
 		if err != nil {
-			return nil, err
-		}
-		if !info.Mode().IsRegular() || info.Size() > maxUploadSize {
-			return nil, fmt.Errorf("%q is not a plain file of at most %d bytes", name, maxUploadSize)
-		}
-		f := uploadFile{path: filepath.Join(dir, name), metrics: isMetrics}
-		if isUpload {
-			uploads = append(uploads, f)
-		} else {
-			metrics = append(metrics, f)
+			errs = append(errs, err)
 		}
 	}
-	if len(uploads)+len(metrics) > maxUploadFiles {
-		return nil, fmt.Errorf("%d bodies to upload, more than the %d allowed", len(uploads)+len(metrics), maxUploadFiles)
+	if err := writeReport(cfg.out, r, links); err != nil {
+		errs = append(errs, err)
 	}
-	return append(uploads, metrics...), nil
+	return errors.Join(errs...)
 }
 
-// publish sends the bodies in cfg.membrowseUpload to the portal.
-func publish(cfg config, out io.Writer) error {
-	key := os.Getenv("MEMBROWSE_API_KEY")
-	if key == "" {
-		return errors.New("MEMBROWSE_API_KEY is not set")
-	}
+// upload sends the MemBrowse reports and benchmark metrics of r to the
+// portal, and returns the Markdown linking each report, by target name.
+func upload(cfg config, r *Run, key string, log io.Writer) (map[string]string, error) {
 	var id *identity
 	if os.Getenv("GITHUB_EVENT_NAME") == "workflow_run" {
 		got, err := runIdentity(os.Getenv("GITHUB_EVENT_PATH"))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		id = &got
 	} else if os.Getenv("GITHUB_ACTIONS") == "true" {
-		return errors.New("-membrowse-upload runs in GitHub Actions only from a workflow_run job, which runs no PR code; use memci/publish")
+		return nil, errors.New("in GitHub Actions memci uploads only from a workflow_run job, which runs no PR code; use memci/publish")
 	}
-	files, err := uploadFiles(cfg.membrowseUpload)
+	if r.Git == nil {
+		fmt.Fprintln(log, "memci: no target has a MemBrowse report; nothing to upload")
+		return nil, nil
+	}
+	git, err := r.Git.git()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if len(files) == 0 {
-		fmt.Fprintln(out, "memci: no MemBrowse bodies to upload")
-		return nil
+	if id != nil {
+		id.apply(&git)
 	}
-	u := uploader{key: key, out: out, sleep: time.Sleep}
+	api, err := url.Parse(cfg.membrowseURL)
+	if err != nil {
+		return nil, fmt.Errorf("-membrowse-url: %w", err)
+	}
+	u := uploader{key: key, log: log, sleep: time.Sleep, api: api}
 	u.client.Configure(internal.HTTPClientConfig{
 		RawBuf:         make([]byte, 32<<10),
 		NumHeaderKVCap: 64,
 		DialTimeout:    30 * time.Second,
 	})
 	if err := u.client.SetOrigin(cfg.membrowseURL); err != nil {
-		return fmt.Errorf("-membrowse-url: %w", err)
+		return nil, fmt.Errorf("-membrowse-url: %w", err)
 	}
 	defer u.client.Close()
 
+	links := make(map[string]string)
 	var errs []error
-	for _, f := range files {
-		if err := u.send(f, id); err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", filepath.Base(f.path), err))
+	// The portal keeps metrics per target and commit: benchmarks are filed
+	// under the first target reported.
+	var first string
+	for i := range r.Targets {
+		t := &r.Targets[i]
+		if !t.Membrowse {
+			continue
+		}
+		if first == "" {
+			first = t.Name
+		}
+		rep := membrowse.Report{
+			Meta:     membrowse.Metadata{Target: t.Name, AnalysisVersion: r.Tool, Identical: t.Identical, Git: git},
+			Analysis: t.MemoryAnalysis,
+		}
+		u.body = rep.AppendJSON(u.body[:0])
+		link, err := u.report(t.Name)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("report of %s: %w", t.Name, err))
+		} else if link != "" {
+			links[t.Name] = link
 		}
 	}
-	return errors.Join(errs...)
+	if r.Bench != nil {
+		reqs := benchMetrics(r.Bench, first, git.Commit, log)
+		for i := range reqs {
+			u.body = reqs[i].AppendJSON(u.body[:0])
+			if err := u.metrics(first, reqs[i].Len()); err != nil {
+				errs = append(errs, fmt.Errorf("metrics of %s: %w", first, err))
+			}
+		}
+	}
+	return links, errors.Join(errs...)
+}
+
+// benchMetrics turns the head's benchmark medians into portal metrics of
+// target named "<package>.<benchmark> B/op" and "... allocs/op", the package
+// relative to the module, in requests of at most the portal's limit. A
+// benchmark whose name is too long for the portal is left out with a warning,
+// and so is every metric when there is no target to file them under.
+func benchMetrics(b *Benchmarks, target string, commit membrowse.Hash, log io.Writer) []membrowse.MetricsRequest {
+	if target == "" {
+		fmt.Fprintln(log, "memci: no target has a MemBrowse report to attach benchmark metrics to")
+		return nil
+	}
+	var reqs []membrowse.MetricsRequest
+	add := func(name, unit string, v *float64) {
+		if v == nil {
+			return
+		}
+		if len(reqs) == 0 || reqs[len(reqs)-1].Full() {
+			reqs = append(reqs, membrowse.MetricsRequest{})
+			reqs[len(reqs)-1].Reset(target, commit)
+		}
+		if err := reqs[len(reqs)-1].Add(name, unit, *v); err != nil {
+			fmt.Fprintf(log, "memci: leaving out metric %q: %v\n", name, err)
+		}
+	}
+	for i := range b.Results {
+		r := &b.Results[i]
+		name := r.Name
+		// The module's own root package, and a benchmark with none, need no
+		// qualifier.
+		if pkg := trimPkg(r.Package, b.Module); pkg != "." && pkg != "—" {
+			name = pkg + "." + name
+		}
+		add(name+" B/op", "B/op", r.BytesHead)
+		add(name+" allocs/op", "allocs/op", r.AllocsHead)
+	}
+	return reqs
 }
 
 type uploader struct {
 	client internal.HTTPClient
 	key    string
-	out    io.Writer
+	log    io.Writer
 	sleep  func(time.Duration)
+	body   []byte // The request body to send.
 	resp   []byte
+	api    *url.URL // The portal's API origin, which links must belong to.
 }
 
-// send checks, rewrites and posts one body, and reports what the portal said.
-func (u *uploader) send(f uploadFile, id *identity) error {
-	body, err := os.ReadFile(f.path)
+// report posts body, target's report, and returns the Markdown linking its
+// comparison at the portal, or saying it is queued; "" for neither.
+func (u *uploader) report(target string) (string, error) {
+	status, resp, err := u.post(membrowse.PathUpload)
 	if err != nil {
-		return err
-	}
-	path, rewrite := membrowse.PathUpload, rewriteUpload
-	if f.metrics {
-		path, rewrite = membrowse.PathMetrics, rewriteMetrics
-	}
-	body, target, err := rewrite(body, id)
-	if err != nil {
-		return err
-	}
-	status, resp, err := u.post(path, body)
-	if err != nil {
-		return err
-	}
-	if status == 401 {
-		return errors.New("HTTP 401: the portal refused MEMBROWSE_API_KEY")
-	}
-	if f.metrics {
-		var r membrowse.Response[membrowse.MetricsResult]
-		if err := u.result(status, resp, &r.Success, &r.Error, func() error { return membrowse.DecodeResponse(resp, &r) }); err != nil {
-			return err
-		}
-		fmt.Fprintf(u.out, "memci: %d metrics of %q stored\n", len(r.Data.Stored), target)
-		return nil
+		return "", err
 	}
 	var r membrowse.Response[membrowse.UploadResult]
 	if err := u.result(status, resp, &r.Success, &r.Error, func() error { return membrowse.DecodeResponse(resp, &r) }); err != nil {
-		return err
+		return "", err
 	}
 	d := &r.Data
-	switch {
-	case d.Deferred():
-		fmt.Fprintf(u.out, "memci: report of %q queued: %q\n", target, d.Reason)
-	case d.ComparisonURL != "":
-		fmt.Fprintf(u.out, "memci: report of %q uploaded: %q\n", target, d.ComparisonURL)
-	default:
-		fmt.Fprintf(u.out, "memci: report of %q uploaded\n", target)
-	}
 	if d.Alerts != nil {
 		for _, b := range d.Alerts.Budgets {
 			// Quoted, so no line of the portal's text can pass for a workflow
 			// command.
-			fmt.Fprintf(u.out, "::warning::MemBrowse budget %q of %q exceeded in %q\n", b.Name, target, b.ExceededRegions)
+			fmt.Fprintf(u.log, "::warning::MemBrowse budget %q of %q exceeded in %q\n", b.Name, target, b.ExceededRegions)
 		}
 	}
+	link, linked := portalLink(d.ComparisonURL, u.api)
+	switch {
+	case d.Deferred():
+		fmt.Fprintf(u.log, "memci: report of %q queued: %q\n", target, d.Reason)
+		return literal(target) + " queued until its base commit has a report", nil
+	case linked:
+		fmt.Fprintf(u.log, "memci: report of %q uploaded: %s\n", target, link)
+		return "[" + literal(target) + "](" + link + ")", nil
+	case d.ComparisonURL != "":
+		fmt.Fprintf(u.log, "::warning::MemBrowse sent %q a comparison link outside %s, which is left out: %q\n",
+			target, u.api.Hostname(), d.ComparisonURL)
+	default:
+		fmt.Fprintf(u.log, "memci: report of %q uploaded\n", target)
+	}
+	return "", nil
+}
+
+// metrics posts body, n metrics of target.
+func (u *uploader) metrics(target string, n int) error {
+	status, resp, err := u.post(membrowse.PathMetrics)
+	if err != nil {
+		return err
+	}
+	var r membrowse.Response[membrowse.MetricsResult]
+	if err := u.result(status, resp, &r.Success, &r.Error, func() error { return membrowse.DecodeResponse(resp, &r) }); err != nil {
+		return err
+	}
+	fmt.Fprintf(u.log, "memci: %d of %d metrics of %q stored\n", len(r.Data.Stored), n, target)
 	return nil
 }
 
@@ -438,6 +331,8 @@ func (u *uploader) send(f uploadFile, id *identity) error {
 func (u *uploader) result(status int, resp []byte, success *bool, msg *string, decode func() error) error {
 	err := decode()
 	switch {
+	case status == 401:
+		return errors.New("HTTP 401: the portal refused MEMBROWSE_API_KEY")
 	case status < 200 || status > 299:
 		if err == nil && *msg != "" {
 			return fmt.Errorf("HTTP %d: %q", status, truncate(*msg, 200))
@@ -451,11 +346,11 @@ func (u *uploader) result(status int, resp []byte, success *bool, msg *string, d
 	return nil
 }
 
-// post sends body to path, trying again while the portal is busy or
+// post sends u.body to path, trying again while the portal is busy or
 // unreachable, and returns the last response.
-func (u *uploader) post(path string, body []byte) (status int, resp []byte, err error) {
+func (u *uploader) post(path string) (status int, resp []byte, err error) {
 	for try := 0; ; try++ {
-		status, resp, err = u.try(path, body)
+		status, resp, err = u.try(path)
 		retry := err != nil || status == 429 || status == 502 || status == 503 || status == 504
 		if !retry || try == len(retryWaits) {
 			return status, resp, err
@@ -464,13 +359,13 @@ func (u *uploader) post(path string, body []byte) (status int, resp []byte, err 
 		if err != nil {
 			why = err.Error()
 		}
-		fmt.Fprintf(u.out, "memci: %s: %s; trying again in %v\n", path, why, retryWaits[try])
+		fmt.Fprintf(u.log, "memci: %s: %s; trying again in %v\n", path, why, retryWaits[try])
 		u.client.Close()
 		u.sleep(retryWaits[try])
 	}
 }
 
-func (u *uploader) try(path string, body []byte) (int, []byte, error) {
+func (u *uploader) try(path string) (int, []byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	c := &u.client
@@ -479,12 +374,39 @@ func (u *uploader) try(path string, body []byte) (int, []byte, error) {
 		!c.SetHeader("User-Agent", "memci") {
 		return 0, nil, internal.ErrRequestTooLarge
 	}
-	status, err := c.Do(ctx, body)
+	status, err := c.Do(ctx, u.body)
 	if err != nil {
 		return 0, nil, err
 	}
 	u.resp, err = c.AppendBody(u.resp[:0], maxResponse)
 	return status, u.resp, err
+}
+
+// portalLink returns raw, a link the portal sent, if it is a plain http or
+// https URL on the portal's domain: the API's host, the site it serves
+// ("api.membrowse.com" serves "membrowse.com"), or a subdomain of that site.
+// https is required unless the API itself is reached over http. Plain means
+// made of URL characters alone, and none of the brackets, parentheses and
+// quotes that could end a Markdown link early.
+func portalLink(raw string, api *url.URL) (string, bool) {
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			strings.IndexByte("-._~:/?#@!$&*+,;=%", c) >= 0) {
+			return "", false
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.Opaque != "" || raw == "" ||
+		u.Scheme != "https" && (u.Scheme != "http" || api.Scheme != "http") {
+		return "", false
+	}
+	host, apiHost := strings.ToLower(u.Hostname()), strings.ToLower(api.Hostname())
+	site := strings.TrimPrefix(apiHost, "api.")
+	if host != apiHost && host != site && !strings.HasSuffix(host, "."+site) {
+		return "", false
+	}
+	return raw, true
 }
 
 func truncate(s string, n int) string {

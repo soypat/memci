@@ -26,7 +26,7 @@ func TestTinyGoMainHost(t *testing.T) {
 
 // TestEndToEndTinyGo builds the firmware for the Raspberry Pi Pico as memci's
 // own CI does, and checks its MemBrowse report places TinyGo's sections in the
-// regions of TinyGo's linker script.
+// regions of TinyGo's linker script, which the report sizes.
 func TestEndToEndTinyGo(t *testing.T) {
 	if testing.Short() {
 		t.Skip("end to end test builds firmware twice")
@@ -58,19 +58,30 @@ func TestEndToEndTinyGo(t *testing.T) {
 	cfg := config{
 		baseDir: ".", headDir: ".", baseRef: "base", headRef: "head",
 		targetsJSON: string(list),
-		kind:        "package",
-		bindiff:     findBindiff(t),
+		kind:        "file",
 		top:         25, failOnGrowth: -1,
+		marker:       defaultMarker,
 		artifactsDir: t.TempDir(),
-		membrowseDir: t.TempDir(),
 	}
-	if _, growths, err := measure(cfg); err != nil {
-		t.Fatal(err)
-	} else if len(growths) != 1 || growths[0].bytes != 0 {
-		t.Errorf("growths = %v; one source tree built twice must measure the same", growths)
+	r, _ := measureRun(t, cfg)
+	pico := &r.Targets[0]
+	if len(r.Targets) != 1 || growth(r, 0) != 0 || len(pico.Changes) != 0 {
+		t.Errorf("%d targets, grown %d bytes, %d changes; one source tree built twice must measure the same",
+			len(r.Targets), growth(r, 0), len(pico.Changes))
+	}
+	// Sized by the script, and flash by the defsym.
+	var sized []string
+	for _, g := range pico.Regions {
+		sized = append(sized, g.Name)
+		if g.Base != g.Head || g.Name == "FLASH_TEXT" && g.Limit != 2048<<10-256 {
+			t.Errorf("region %+v", g)
+		}
+	}
+	slices.Sort(sized)
+	if !slices.Equal(sized, []string{"BOOT2_TEXT", "FLASH_TEXT", "RAM"}) {
+		t.Errorf("regions %q", sized)
 	}
 	checkArtifacts(t, filepath.Join(cfg.artifactsDir, "pico"), "base-tinygo-main.elf", "head-tinygo-main.elf")
-	arts := checkArtifacts(t, cfg.membrowseDir, "pico.upload.json")
 
 	var up struct {
 		Analysis struct {
@@ -92,9 +103,9 @@ func TestEndToEndTinyGo(t *testing.T) {
 				File    string `json:"source_file"`
 				Line    int    `json:"source_line"`
 			} `json:"symbols"`
-		} `json:"memory_analysis"`
+		}
 	}
-	if err := json.Unmarshal(arts["pico.upload.json"], &up); err != nil {
+	if err := json.Unmarshal(pico.MemoryAnalysis, &up.Analysis); err != nil {
 		t.Fatal(err)
 	}
 	a := &up.Analysis

@@ -22,10 +22,6 @@ jobs:
 
       - run: go vet ./...
 
-      # The end-to-end tests need a real bindiff; without one they skip, which
-      # would leave the size half untested.
-      - run: go install github.com/soypat/tinyboot/cmd/bindiff@latest
-
       # The TinyGo end-to-end test builds testdata/tinygo-main for the Pico;
       # without TinyGo it skips. 0.45 builds with Go 1.26 and 1.27 only.
       - uses: acifani/setup-tinygo@f51bf108c9895381060398804ce6cf6f62692106 # v3.0.1

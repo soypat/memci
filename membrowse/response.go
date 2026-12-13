@@ -64,7 +64,7 @@ type Budget struct {
 	ExceededBy      map[string]int64 `json:"exceeded_by"`
 }
 
-// Changes compares a report with its parent's. A summary has no Symbols.
+// Changes compares a report with its parent's.
 type Changes struct {
 	Regions  ChangeSet `json:"regions"`
 	Sections ChangeSet `json:"sections"`
@@ -101,45 +101,4 @@ type MetricsResult struct {
 	Target string   `json:"target"`
 	Commit string   `json:"commit"`
 	Stored []string `json:"metrics_stored"`
-}
-
-// Summary is the data of a reply to a [SummaryQuery].
-type Summary struct {
-	CommitSHA    string          `json:"commit_sha"`
-	PRNumber     string          `json:"pr_number"` // Empty when not from a pull request.
-	DashboardURL string          `json:"dashboard_url"`
-	Targets      []TargetSummary `json:"targets"` // One per target with a report.
-}
-
-// TargetSummary is one target's report at the summarized commit.
-type TargetSummary struct {
-	TargetName     string         `json:"target_name"`
-	DashboardURL   string         `json:"dashboard_url"`
-	Alerts         *Alerts        `json:"alerts"`
-	ChangesSummary ChangesSummary `json:"changes_summary"`
-}
-
-// ChangesSummary is a target's layout and its changes, symbols left out.
-type ChangesSummary struct {
-	MemoryLayout map[string]LayoutRegion `json:"memory_layout"`
-	Changes      Changes                 `json:"changes"`
-}
-
-// LayoutRegion is a region as the portal stored it from a report.
-type LayoutRegion struct {
-	Address     uint64          `json:"address"`
-	LimitSize   uint64          `json:"limit_size"`
-	UsedSize    uint64          `json:"used_size"`
-	FreeSize    int64           `json:"free_size"`
-	Utilization float64         `json:"utilization_percent"`
-	Type        string          `json:"type"`
-	Sections    []LayoutSection `json:"sections"`
-}
-
-// LayoutSection is a section of a [LayoutRegion].
-type LayoutSection struct {
-	Name    string `json:"name"`
-	Address uint64 `json:"address"`
-	Size    uint64 `json:"size"`
-	Type    string `json:"type"`
 }

@@ -3,24 +3,13 @@
 // client sends what [Report.AppendJSON] and [MetricsRequest.AppendJSON] write
 // to the paths below and decodes replies with [DecodeResponse].
 //
-// The memory analysis is built from tinyboot's binary readers rather than
-// alongside them: an [Analysis] holds [xobj.Section] and [xobj.Symbol] values,
-// [xld.Region] values from the linker script and [xelf.ProgHeader] values as
-// they are, plus what membrowse adds: names, region placement and usage, and
-// source positions.
+// A report's memory analysis is a [footprint.Analysis] in the portal's terms,
+// which [AppendAnalysis] writes: ELF enums named as pyelftools names them,
+// sections typed code, data or rodata, symbols at their ELF values.
 //
-// Building one follows the style of those readers. Tables grow and are then
-// reused; names are read from the binary straight into one byte arena and
-// referred to by [Str]; errors are constants. A [Builder] analyzing binary
-// after binary into the same [Analysis] allocates nothing once its tables have
-// grown to fit, and encoding a request into a reused buffer allocates nothing
-// at all. Where the portal bounds a request, so does the type: a
-// [MetricsRequest] is a fixed array of [MaxMetrics] metrics.
-//
-// [xobj.Section]: https://pkg.go.dev/github.com/soypat/tinyboot/build/xobj#Section
-// [xobj.Symbol]: https://pkg.go.dev/github.com/soypat/tinyboot/build/xobj#Symbol
-// [xld.Region]: https://pkg.go.dev/github.com/soypat/tinyboot/build/xld#Region
-// [xelf.ProgHeader]: https://pkg.go.dev/github.com/soypat/tinyboot/build/xelf#ProgHeader
+// Encoding a request into a reused buffer allocates nothing. Where the portal
+// bounds a request, so does the type: a [MetricsRequest] is a fixed array of
+// [MaxMetrics] metrics.
 package membrowse
 
 //go:generate stringer -linecomment -output=stringers.go -type=mbErr
@@ -30,7 +19,6 @@ const (
 	DefaultBaseURL = "https://api.membrowse.com"
 	PathUpload     = "/upload"  // POST a [Report].
 	PathMetrics    = "/metrics" // POST a [MetricsRequest].
-	PathSummary    = "/summary" // GET with a [SummaryQuery].
 )
 
 // Limits the portal enforces on a request.
@@ -51,21 +39,11 @@ func (e mbErr) Error() string { return e.String() }
 const (
 	_ mbErr = iota
 
-	ErrMetricsFull      // too many metrics for one request
-	ErrMetricName       // metric name empty or too long
-	ErrMetricUnit       // metric unit too long
-	ErrNotFinite        // metric value not finite
-	ErrDuplicateMetric  // metric named twice in one request
-	ErrBadHash          // malformed commit hash
-	ErrAncestryFull     // ancestry already holds the most commits the portal accepts
-	ErrNoLoadedSections // binary has no loaded sections
-	ErrNoProgress       // line table unit did not advance
+	ErrMetricsFull     // too many metrics for one request
+	ErrMetricName      // metric name empty or too long
+	ErrMetricUnit      // metric unit too long
+	ErrNotFinite       // metric value not finite
+	ErrDuplicateMetric // metric named twice in one request
+	ErrBadHash         // malformed commit hash
+	ErrAncestryFull    // ancestry already holds the most commits the portal accepts
 )
-
-// resize returns s with length n, reusing its memory when it already has room.
-func resize[T any](s []T, n int) []T {
-	if cap(s) < n {
-		return make([]T, n)
-	}
-	return s[:n]
-}

@@ -1,9 +1,8 @@
-package membrowse
+package footprint
 
 import (
 	"bytes"
 	"cmp"
-	"math"
 	"slices"
 
 	"github.com/soypat/tinyboot/build/elfutil"
@@ -19,38 +18,9 @@ const defaultAux = 4096
 // resolved every time they are used.
 const maxFileMemo = 1 << 14
 
-// attributeLines gives each symbol whose section the line table describes the
-// source position of its lowest address: the position of the first line range
-// overlapping it. An untyped symbol gets none: it says nothing of what lies at
-// its address, most often data such as a vector table, where a linker leaves
-// line sequences of the code it discarded.
-//
-// Source positions are the line table's, so a data object -- which has no
-// code to step through -- gets none. A future pass over .debug_info's
-// declarations would give those their DW_AT_decl_file and DW_AT_decl_line.
-func (b *Builder) attributeLines(dst *Analysis) error {
-	b.spans = b.spans[:0]
-	for i := range dst.Symbols {
-		sym := &dst.Symbols[i]
-		sec := &dst.Sections[sym.Sec]
-		if !sec.InLines || sym.Untyped {
-			continue
-		}
-		start := sec.LineBase + sym.Off
-		// A zero-size symbol still names an address worth attributing.
-		end := start + max(sym.Size, 1)
-		b.spans = append(b.spans, symSpan{start: start, end: end, sym: int32(i), at: math.MaxUint64})
-	}
-	if len(b.spans) == 0 {
-		return nil
-	}
-	slices.SortFunc(b.spans, func(x, y symSpan) int { return cmp.Compare(x.start, y.start) })
-	b.maxEnd = resize(b.maxEnd, len(b.spans))
-	var m uint64
-	for i, s := range b.spans {
-		m = max(m, s.end)
-		b.maxEnd[i] = m
-	}
+// readLines fills dst.Lines with the binary's line table and gives each
+// symbol the source position of its lowest address.
+func (b *Builder) readLines(dst *Analysis) error {
 	if len(b.aux) < defaultAux {
 		b.aux = resize(b.aux, defaultAux)
 	}
@@ -68,22 +38,23 @@ func (b *Builder) attributeLines(dst *Analysis) error {
 		err = b.walkLines(dst, size)
 		// Asserted rather than matched with errors.As, whose target would
 		// escape: DecodeLineUnit returns it unwrapped, as does walkLines.
-		small, ok := err.(xdwarf.AuxTooSmallError)
-		if !ok || small.Need <= len(b.aux) {
-			return err
+		if small, ok := err.(xdwarf.AuxTooSmallError); ok && small.Need > len(b.aux) {
+			b.aux = resize(b.aux, small.Need)
+			// Start over: forget what the failed walk read.
+			dst.str = dst.str[:mark]
+			dst.Lines = dst.Lines[:0]
+			continue
 		}
-		b.aux = resize(b.aux, small.Need)
-		// Start over: forget what the failed walk attributed.
-		dst.str = dst.str[:mark]
-		for i := range b.spans {
-			s := &b.spans[i]
-			s.at = math.MaxUint64
-			dst.Symbols[s.sym].File, dst.Symbols[s.sym].Line = Str{}, 0
-		}
+		// What was read before a failure is kept: it is as good as a table
+		// that ended there.
+		dst.indexLines()
+		dst.positionSymbols()
+		return err
 	}
 }
 
-// walkLines attributes every line range of .debug_line, size bytes long.
+// walkLines appends every line range of .debug_line, size bytes long, to
+// dst.Lines.
 func (b *Builder) walkLines(dst *Analysis, size int64) error {
 	for off := int64(0); off < size; {
 		next, err := xdwarf.DecodeLineUnit(&b.unit, b.lines, off, size, b.aux)
@@ -96,9 +67,11 @@ func (b *Builder) walkLines(dst *Analysis, size int64) error {
 		b.files = resize(b.files, min(b.unit.NumFiles(), maxFileMemo))
 		clear(b.files)
 		for r := range b.unit.Ranges {
-			if r.Line != 0 {
-				b.attribute(dst, r)
+			file, ok := b.fileName(dst, r.File)
+			if !ok {
+				continue // A file outside the unit's table: leave these bytes unattributed.
 			}
+			dst.Lines = append(dst.Lines, Line{Start: r.Start, End: r.End, File: file, Line: r.Line, Column: r.Column})
 		}
 		if err := b.unit.Err(); err != nil {
 			return err
@@ -108,33 +81,62 @@ func (b *Builder) walkLines(dst *Analysis, size int64) error {
 	return nil
 }
 
-// attribute gives r's position to each symbol r overlaps that no lower range
-// has given one.
-func (b *Builder) attribute(dst *Analysis, r xdwarf.LineRange) {
-	// First span that could reach r.Start. Spans are sorted by start, which
-	// leaves their ends unordered; their running maximum is ordered, and once
-	// it passes r.Start every span reaching it lies at or after that point.
-	lo, hi := 0, len(b.spans)
+// indexLines sorts Lines by start, keeping the table's order among equal
+// starts, and builds the running maximum of their ends that overlap searches
+// use.
+func (a *Analysis) indexLines() {
+	slices.SortStableFunc(a.Lines, func(x, y Line) int { return cmp.Compare(x.Start, y.Start) })
+	a.lineMax = resize(a.lineMax, len(a.Lines))
+	var m uint64
+	for i := range a.Lines {
+		m = max(m, a.Lines[i].End)
+		a.lineMax[i] = m
+	}
+}
+
+// firstLine returns the index of the first of Lines that could overlap an
+// address range starting at start: Lines are sorted by start, which leaves
+// their ends unordered, but their running maximum is ordered, and once it
+// passes start every line reaching it lies at or after that point.
+func (a *Analysis) firstLine(start uint64) int {
+	lo, hi := 0, len(a.lineMax)
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
-		if b.maxEnd[mid] > r.Start {
+		if a.lineMax[mid] > start {
 			hi = mid
 		} else {
 			lo = mid + 1
 		}
 	}
-	for i := lo; i < len(b.spans) && b.spans[i].start < r.End; i++ {
-		s := &b.spans[i]
-		if s.end <= r.Start || r.Start >= s.at {
+	return lo
+}
+
+// positionSymbols gives each symbol whose section the line table describes the
+// source position of its lowest address: that of the first line of nonzero
+// number overlapping it, the earliest in the table among equal starts. An
+// untyped symbol gets none: it says nothing of what lies at its address, most
+// often data such as a vector table, where a linker leaves line sequences of
+// the code it discarded.
+//
+// Source positions are the line table's, so a data object -- which has no
+// code to step through -- gets none. A future pass over .debug_info's
+// declarations would give those their DW_AT_decl_file and DW_AT_decl_line.
+func (a *Analysis) positionSymbols() {
+	for i := range a.Symbols {
+		sym := &a.Symbols[i]
+		sec := &a.Sections[sym.Sec]
+		if !sec.InLines || sym.Untyped {
 			continue
 		}
-		file, ok := b.fileName(dst, r.File)
-		if !ok {
-			return // A file outside the unit's table: leave these bytes unattributed.
+		start := sec.LineBase + sym.Off
+		// A zero-size symbol still names an address worth attributing.
+		end := start + max(sym.Size, 1)
+		for j := a.firstLine(start); j < len(a.Lines) && a.Lines[j].Start < end; j++ {
+			if l := &a.Lines[j]; l.End > start && l.Line != 0 {
+				sym.File, sym.Line = l.File, l.Line
+				break
+			}
 		}
-		s.at = r.Start
-		sym := &dst.Symbols[s.sym]
-		sym.File, sym.Line = file, r.Line
 	}
 }
 
