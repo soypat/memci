@@ -23,6 +23,11 @@ import (
 	"github.com/soypat/tinyboot/build/xld"
 )
 
+// version names this build of memci when Go cannot: the action sets it to the
+// ref it is used at with -ldflags -X, as its downloaded source has no version
+// control to stamp the build from, which leaves Go's "(devel)".
+var version string
+
 // measure builds, analyzes and benchmarks both revisions, and returns what
 // they measured.
 func measure(cfg config) (*Run, error) {
@@ -42,7 +47,8 @@ func measure(cfg config) (*Run, error) {
 	if err != nil {
 		return nil, fmt.Errorf("-kind: %w", err)
 	}
-	if info, ok := debug.ReadBuildInfo(); ok {
+	run.Tool = version
+	if info, ok := debug.ReadBuildInfo(); ok && run.Tool == "" {
 		run.Tool = info.Main.Version
 	}
 	if cfg.targets != "" || cfg.targetsJSON != "" {

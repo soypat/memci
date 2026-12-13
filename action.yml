@@ -47,6 +47,7 @@ runs:
         ARGS: ${{ inputs.args }}
         TARGETS: ${{ inputs.targets }}
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        ACTION_REF: ${{ github.action_ref }}
       run: |
         set -euo pipefail
         # On pull_request the checkout is GitHub's test merge of the PR into the
@@ -80,8 +81,9 @@ runs:
         fi
         git worktree add --detach "${RUNNER_TEMP}/base" refs/memci/base
         # Build memci from this action's own checkout so the tool and the action
-        # version cannot drift apart.
-        (cd "${GITHUB_ACTION_PATH}" && go build -o "${RUNNER_TEMP}/memci" .)
+        # version cannot drift apart. That source has no version control to
+        # stamp memci's version from, so it is the ref the action is used at.
+        (cd "${GITHUB_ACTION_PATH}" && go build -ldflags "-X main.version=${ACTION_REF}" -o "${RUNNER_TEMP}/memci" .)
         # An array so the JSON stays one argument. Without a list, every main
         # package gets a host build; naming one replaces that rather than
         # adding to it. Pass -targets in args to have both.
