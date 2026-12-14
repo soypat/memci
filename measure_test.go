@@ -207,21 +207,21 @@ func TestSizerMeasure(t *testing.T) {
 	writeFiles(t, dir, map[string]string{"nrf52.ld": elftest.NRF52Script})
 	cfg := config{baseDir: dir, headDir: dir, baseRef: "main", headRef: "pr"}
 	fw := target{Name: "fw", LD: "nrf52.ld", Mem: true, Membrowse: true}
-	// The base is the parent a report names, so a build alike is identical.
+	// Only -identical marks a report identical: a build alike to its base
+	// still carries its analysis.
 	for _, c := range []struct {
 		name       string
 		base, head string
-		identical  bool
 	}{
-		{"same", blinky, blinky, true},
-		{"changed", blink, blinky, false},
+		{"same", blinky, blinky},
+		{"changed", blink, blinky},
 	} {
 		s := &sizer{kind: footprint.KindSymbol}
 		tr, err := s.measure(cfg, fw, c.base, c.head)
 		if err != nil {
 			t.Fatal(c.name, err)
 		}
-		if tr.Identical != c.identical || (tr.MemoryAnalysis == nil) != c.identical {
+		if tr.Identical || tr.MemoryAnalysis == nil {
 			t.Errorf("%s: identical %v with %d bytes of analysis", c.name, tr.Identical, len(tr.MemoryAnalysis))
 		}
 		// The changes account for the whole difference, and only for it.
