@@ -345,6 +345,13 @@ func (s *sizer) analyze(cfg config, t target, base bool, path string, dst *footp
 	if err := analyzeBinary(cfg, &s.builder, layout, dir, path, dst); err != nil {
 		return fmt.Errorf("analyzing %s at %s: %w", t.Name, ref, err)
 	}
+	for _, name := range t.OmitRegions {
+		// The base's script may predate the region; the head's names it, or
+		// the name is wrong.
+		if !dst.OmitRegion(name) && !base {
+			return fmt.Errorf("omit_regions of %s at %s: %s has no region %q", t.Name, ref, t.LD, name)
+		}
+	}
 	if t.ToolchainCommand != "" {
 		name, err := toolchain(cfg, t, dir)
 		if err != nil {

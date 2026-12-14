@@ -29,6 +29,7 @@ inputs:
                            memci/publish uploads
         ld, defsym       - linker script and --defsym values whose MEMORY regions
                            the report sizes, and a MemBrowse report places sections in
+        omit_regions     - regions of ld left out of the report, with what they hold
         toolchain_command - shell command printing the toolchain's name for the
                            MemBrowse report; without it, read from the binary
         upload_artifacts - files kept in the memci-artifacts artifact: elf

@@ -1,6 +1,7 @@
 package footprint
 
 import (
+	"slices"
 	"strconv"
 
 	"github.com/soypat/tinyboot/build/xelf"
@@ -146,6 +147,39 @@ func (a *Analysis) Reset() {
 
 // Bytes returns the string s locates. The result aliases a's arena.
 func (a *Analysis) Bytes(s Str) []byte { return a.str[s.off : s.off+s.n : s.off+s.n] }
+
+// OmitRegion removes the declared region named name from a placed analysis,
+// along with what it holds: a section placed nowhere else is then no longer
+// [Section.Resident], so a report lists neither it nor its symbols. A section
+// run from the region and loaded from another, or the other way around, keeps
+// its other place. It reports whether a declared region had the name.
+func (a *Analysis) OmitRegion(name string) bool {
+	i := slices.IndexFunc(a.Regions, func(r Region) bool {
+		return !r.Inferred && string(a.Bytes(r.Name)) == name
+	})
+	if i < 0 {
+		return false
+	}
+	a.Regions = slices.Delete(a.Regions, i, i+1)
+	omit := func(r *int32) bool {
+		if *r == int32(i) {
+			*r = -1
+			return true
+		}
+		if *r > int32(i) {
+			*r--
+		}
+		return false
+	}
+	for j := range a.Sections {
+		s := &a.Sections[j]
+		run, load := omit(&s.Region), omit(&s.LoadRegion)
+		if (run || load) && s.Region < 0 && s.LoadRegion < 0 {
+			s.Resident = false
+		}
+	}
+	return true
+}
 
 // SetToolchain records the toolchain that built the binary, such as
 // "tinygo-0.40.0".

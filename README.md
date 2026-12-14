@@ -276,6 +276,7 @@ jobs:
 | `mem` | Measure the loadable image plus `.bss` instead of the file. |
 | `membrowse` | Make a [MemBrowse](#membrowse) report of the head build. |
 | `ld`, `defsym` | Linker script and `--defsym` values; see [memory regions](#memory-regions). |
+| `omit_regions` | Regions of `ld` left out of the report, with the sections placed in them, such as `["BOOT2_TEXT"]`. |
 | `toolchain_command` | Shell command printing the toolchain's name for the MemBrowse report, one line, such as `echo zig-$(zig version)`. Run like `build`. Without it the name is read from the binary. |
 | `upload_artifacts` | Files to keep; see [artifacts](#artifacts). |
 
@@ -404,6 +405,11 @@ above it (where TinyGo's `targets/` live) and in the checkout. `defsym` defines
 the symbols the script expects from the linker's command line. A target without
 `ld`, such as a host binary, gets no regions table, and its MemBrowse report
 infers regions from its loadable segments.
+
+`omit_regions` leaves out regions nobody watches, like the RP2040's fixed
+256-byte `BOOT2_TEXT`. Sections are placed first, so what an omitted region
+holds drops out of the report rather than landing in another region. Its bytes
+are no longer reported, so a change to them goes unseen.
 
 `setup-tinygo` does not set `TINYGOROOT`; a step before memci's can:
 

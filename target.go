@@ -34,6 +34,11 @@ type target struct {
 	// Defsym defines symbols the script expects from the linker command line,
 	// as --defsym does: "__flash_size=2048K".
 	Defsym []string `json:"defsym"`
+	// OmitRegions names MEMORY regions of LD left out of the report, with the
+	// sections placed in them: TinyGo's BOOT2_TEXT on the RP2040, a fixed 256
+	// bytes. Sections are placed first, so what an omitted region holds is not
+	// placed in another instead.
+	OmitRegions []string `json:"omit_regions"`
 	// ToolchainCommand is a shell command printing the name of what built the
 	// binary, such as "zig version", for its MemBrowse report. It runs as Build
 	// does, after it, in each checkout. Without one the report names the
@@ -75,6 +80,9 @@ func parseTargets(raw string) ([]target, error) {
 		t := &out[i]
 		if len(t.Defsym) > 0 && t.LD == "" {
 			return nil, fmt.Errorf("target %q: defsym defines symbols of a linker script, and there is no ld", t.Name)
+		}
+		if len(t.OmitRegions) > 0 && t.LD == "" {
+			return nil, fmt.Errorf("target %q: omit_regions names regions of a linker script, and there is no ld", t.Name)
 		}
 		if t.ToolchainCommand != "" && !t.Membrowse {
 			return nil, fmt.Errorf("target %q: toolchain_command names the toolchain in a MemBrowse report, and membrowse is not set", t.Name)
