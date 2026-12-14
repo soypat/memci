@@ -376,8 +376,8 @@ report of its head build. memci keeps it in `memci.json`, and
   (`lib/compiler-rt-builtins/arm/aeabi_memcpy.S`). The report names the base
   memci compared against as the commit's parent, as the MemBrowse CLI does:
   the first parent of GitHub's merge on a pull request, the tip a push
-  replaced. When both builds have the same footprint it is marked `identical`
-  and carries no analysis. It also carries up to 200 commits of first-parent
+  replaced. It carries the head build's analysis even when both builds have
+  the same footprint: only `-identical` marks it `identical`. It also carries up to 200 commits of first-parent
   history from the commit it is filed under, the pull request's head on a
   pull request, which MemBrowse uses to compare past commits without a report.
   memci fetches that history into a shallow checkout.

@@ -85,11 +85,10 @@ func TestEndToEndTinyGo(t *testing.T) {
 		t.Errorf("regions %q", sized)
 	}
 	checkArtifacts(t, filepath.Join(cfg.artifactsDir, "pico"), "base-tinygo-main.elf", "head-tinygo-main.elf")
-	// Its base is the parent its report names, so the report is identical and
-	// carries no analysis. The head build, still at elf, analyzed as a target
-	// new on the head has one.
-	if !pico.Identical || pico.MemoryAnalysis != nil {
-		t.Errorf("identical %v with %d bytes of analysis; want identical to its base", pico.Identical, len(pico.MemoryAnalysis))
+	// A build alike to its base still carries its analysis: only -identical
+	// marks a report identical.
+	if pico.Identical || pico.MemoryAnalysis == nil {
+		t.Errorf("identical %v with %d bytes of analysis; want the analysis", pico.Identical, len(pico.MemoryAnalysis))
 	}
 	targets, err := parseTargets(string(list))
 	if err != nil {

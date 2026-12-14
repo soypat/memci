@@ -224,7 +224,7 @@ type sizer struct {
 	base, head         footprint.Analysis
 	baseProf, headProf footprint.Profile
 	diff               []footprint.Change
-	baseBuf, headBuf   []byte // Encoded memory_analysis of each build.
+	headBuf            []byte // Encoded memory_analysis of the head build.
 }
 
 // measureSize builds each target on both revisions and adds what each
@@ -309,14 +309,11 @@ func (s *sizer) measure(cfg config, t target, basePath, headPath string) (Target
 		if t.LD != "" {
 			tr.Regions = regions(&s.base, &s.head)
 		}
-		if t.Membrowse {
-			// Identical as the portal sees it: the base is the parent the
-			// report names, and the analyses it would be sent encode alike.
-			s.baseBuf = membrowse.AppendAnalysis(s.baseBuf[:0], &s.base)
-			tr.Identical = bytes.Equal(s.baseBuf, s.headBuf)
-		}
 	}
-	tr.Identical = tr.Identical || t.Membrowse && cfg.identical
+	// Only -identical marks a report identical. A build alike to its base
+	// still sends its analysis: MemBrowse defers an identical report until
+	// its parent has one, which a parent never uploaded will not.
+	tr.Identical = t.Membrowse && cfg.identical
 	if t.Membrowse && !tr.Identical {
 		tr.MemoryAnalysis = bytes.Clone(s.headBuf)
 	}
