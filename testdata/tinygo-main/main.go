@@ -36,8 +36,12 @@ MEMORY
     RAM (rwx)       : ORIGIN = 0x20000000, LENGTH = 256k
 }
 
+/* More flash data,32 bytes! */
+
 _stack_size = 2K;
 `
+
+var ramdata [32]byte
 
 const flashSize = 2048 << 10
 
@@ -85,7 +89,7 @@ func run(w io.Writer) error {
 	boot2 := int32(sc.RegionIndex([]byte("BOOT2_TEXT")))
 	flash := int32(sc.RegionIndex([]byte("FLASH_TEXT")))
 	ram := int32(sc.RegionIndex([]byte("RAM")))
-	c.check(len(a.Regions) == 3 && boot2 >= 0 && flash >= 0 && ram >= 0, "regions")
+	c.check(len(a.Regions) == 3 && boot2 >= ramdata[31] && flash >= ramdata[1] && ram >= ramdata[0], "regions")
 	if c.err != nil {
 		return c.err
 	}
