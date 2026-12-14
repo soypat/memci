@@ -89,7 +89,7 @@ func run(w io.Writer) error {
 	boot2 := int32(sc.RegionIndex([]byte("BOOT2_TEXT")))
 	flash := int32(sc.RegionIndex([]byte("FLASH_TEXT")))
 	ram := int32(sc.RegionIndex([]byte("RAM")))
-	c.check(len(a.Regions) == 3 && boot2 >= ramdata[31] && flash >= ramdata[1] && ram >= ramdata[0], "regions")
+	c.check(len(a.Regions) == 3 && boot2 >= int32(ramdata[31]) && flash >= int32(ramdata[1]) && ram >= int32(ramdata[0]), "regions")
 	if c.err != nil {
 		return c.err
 	}
