@@ -338,7 +338,7 @@ func TestPublish(t *testing.T) {
 		t.Fatalf("%v\n%s", err, log)
 	}
 	t.Logf("\n%s\n%s", log, comment)
-	if !strings.HasPrefix(comment, defaultMarker+"\n") || !strings.Contains(comment, "**MemBrowse:** [<code>pico</code>]("+comparison+")") {
+	if !strings.HasPrefix(comment, defaultMarker+"\n") || !strings.Contains(comment, "✨ **MemBrowse:** [<code>pico</code>]("+comparison+")") {
 		t.Errorf("the comment does not link the report:\n%s", comment)
 	}
 	// The exceeded budget is named beside the link, as text.
@@ -535,7 +535,7 @@ func TestPublishLinks(t *testing.T) {
 		warn             bool
 	}{
 		{"deferred", `{"status": "deferred", "reason": "parent_not_yet_available"}`,
-			"\n**MemBrowse:** <code>pico</code> queued until its base commit has a report\n", false},
+			"\n✨ **MemBrowse:** <code>pico</code> queued until its base commit has a report\n", false},
 		{"elsewhere", `{"comparison_url": "https://membrowse.example/c/1"}`, "", true},
 		{"script", `{"comparison_url": "javascript:alert(1)"}`, "", true},
 		{"no link", `{}`, "", false},

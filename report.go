@@ -115,7 +115,7 @@ func sizeSection(r *Run, links map[string]string) section {
 		})
 	}
 	if len(uploads) > 0 {
-		sec.notes = append(sec.notes, "**MemBrowse:** "+strings.Join(uploads, " · "))
+		sec.notes = append(sec.notes, "✨ **MemBrowse:** "+strings.Join(uploads, " · "))
 	}
 	sec.detailsSummary = "Breakdown by " + r.Kind
 	return sec

@@ -428,7 +428,7 @@ is how MemBrowse compares one.
 The pull request's comment then ends with a link to each target's comparison
 at MemBrowse:
 
-> **MemBrowse:** [`pico`](https://membrowse.com/…/compare?head=…&base=…)
+> ✨ **MemBrowse:** [`pico`](https://membrowse.com/…/compare?head=…&base=…)
 
 A target whose report exceeds a MemBrowse budget is followed by the budget's
 name and the regions it exceeds, and the publish job logs a warning.
