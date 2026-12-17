@@ -30,6 +30,7 @@ func (m *Metric) Unit() []byte { return m.unit[:m.unitLen] }
 type MetricsRequest struct {
 	Target  string
 	Commit  Hash
+	ForkPR  ForkPR // Set when the request has no API key.
 	metrics [MaxMetrics]Metric
 	n       uint8
 }
@@ -90,6 +91,7 @@ func (r *MetricsRequest) AppendJSON(dst []byte) []byte {
 	w.Key("commit_hash")
 	w.Bytes(r.Commit.AppendHex(buf[:0]))
 	w.EndObject()
+	r.ForkPR.write(&w, r.Commit)
 	w.EndObject()
 	w.Key("metrics")
 	w.BeginObject()

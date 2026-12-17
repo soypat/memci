@@ -10,10 +10,12 @@ description: Post a memci report to its pull request, and upload the run's MemBr
 #     every name the change chose shown as text. Links to the MemBrowse reports
 #     it uploaded are added only if they lead to the portal.
 #   - The API key reaches memci only for runs from this repository, and memci
-#     refuses a run from a fork too. It files each report under the commit,
-#     branch and pull request GitHub's event names, not the ones memci.json
+#     refuses to send it with a run from a fork too. It files each report under
+#     the commit, branch and pull request GitHub names, not the ones memci.json
 #     claims.
-#   - Pull requests from forks get the comment, without an upload.
+#   - Runs of pull requests from forks are uploaded without the key: MemBrowse
+#     checks with GitHub that the commit is of that pull request, and files the
+#     report under it alone. It does so for public projects only.
 
 inputs:
   run-id:
@@ -25,7 +27,8 @@ inputs:
   membrowse-api-key:
     description: |
       MemBrowse API key, such as secrets.MEMBROWSE_API_KEY. Empty skips the
-      upload. Runs from forks are never uploaded.
+      upload. Runs from forks of a public repository are uploaded too, but
+      the key is not sent with them.
     default: ""
 
 runs:
@@ -39,12 +42,39 @@ runs:
         run-id: ${{ inputs.run-id }}
         github-token: ${{ inputs.token }}
 
-    # Uploads, when there is a key and the run is this repository's, then
-    # renders the comment linking the uploads. Expression string comparison
-    # ignores case, as GitHub's repository names do. A failed upload still
-    # leaves the comment to post.
-    - shell: bash
+    # The pull request of the run, to comment on and to upload a fork's run under.
+    - id: pr
+      if: ${{ github.event.workflow_run.event == 'pull_request' }}
+      shell: bash
       env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+        HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+        HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+      run: |
+        set -euo pipefail
+        # workflow_run leaves pull_requests empty for forks, and commits/{sha}/pulls
+        # cannot see a commit that lives only in the fork. Look the PR up by the
+        # fork's owner:branch instead, both from the trusted event rather than the
+        # artifact, and require the head SHA to match so a branch that has since
+        # moved on is not commented with a stale report.
+        pr="${PR:-$(gh api -X GET "repos/${REPO}/pulls" \
+          -f state=open -f head="${HEAD_OWNER}:${HEAD_BRANCH}" \
+          --jq "map(select(.head.sha == \"${HEAD_SHA}\")) | .[0].number // empty")}"
+        [ -n "$pr" ] || { echo "::warning::No open PR for ${HEAD_SHA}; nothing to comment on."; exit 0; }
+        echo "number=${pr}" >> "${GITHUB_OUTPUT}"
+
+    # Uploads, when there is a key, then renders the comment linking the
+    # uploads. The key is for this repository's runs: a fork's is uploaded under
+    # its pull request instead, when the repository is public. Expression string
+    # comparison ignores case, as GitHub's repository names do. A failed upload
+    # still leaves the comment to post.
+    - if: ${{ !cancelled() && steps.report.outcome == 'success' }}
+      shell: bash
+      env:
+        MEMBROWSE_FORK_PR: ${{ github.event.workflow_run.head_repository.full_name != github.repository && inputs.membrowse-api-key != '' && !github.event.repository.private && steps.pr.outputs.number || '' }}
         MEMBROWSE_API_KEY: ${{ github.event.workflow_run.head_repository.full_name == github.repository && inputs.membrowse-api-key || '' }}
       run: |
         set -euo pipefail
@@ -60,10 +90,7 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.token }}
         REPO: ${{ github.repository }}
-        PR: ${{ github.event.workflow_run.pull_requests[0].number }}
-        HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-        HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
-        HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        PR: ${{ steps.pr.outputs.number }}
       run: |
         set -euo pipefail
         body="${RUNNER_TEMP}/memci-comment.md"
@@ -75,22 +102,14 @@ runs:
         case "$marker" in '<!--'*'-->') ;; *) echo "::error::not a memci report"; exit 1;; esac
         [ "$(wc -c < "$body")" -le 65536 ] || { echo "::error::report too large to post"; exit 1; }
 
-        # workflow_run leaves pull_requests empty for forks, and commits/{sha}/pulls
-        # cannot see a commit that lives only in the fork. Look the PR up by the
-        # fork's owner:branch instead, both from the trusted event rather than the
-        # artifact, and require the head SHA to match so a branch that has since
-        # moved on is not commented with a stale report.
-        pr="${PR:-$(gh api -X GET "repos/${REPO}/pulls" \
-          -f state=open -f head="${HEAD_OWNER}:${HEAD_BRANCH}" \
-          --jq "map(select(.head.sha == \"${HEAD_SHA}\")) | .[0].number // empty")}"
-        [ -n "$pr" ] || { echo "::warning::No open PR for ${HEAD_SHA}; nothing to comment."; exit 0; }
+        [ -n "$PR" ] || { echo "No pull request to comment on."; exit 0; }
 
-        id="$(gh api "repos/${REPO}/issues/${pr}/comments" --paginate \
+        id="$(gh api "repos/${REPO}/issues/${PR}/comments" --paginate \
           --jq ".[] | select(.body | startswith(\"${marker}\")) | .id" | head -n1)"
         if [ -n "$id" ]; then
           jq -n --rawfile body "$body" '{body: $body}' |
             gh api --method PATCH "repos/${REPO}/issues/comments/${id}" --input -
         else
           jq -n --rawfile body "$body" '{body: $body}' |
-            gh api --method POST "repos/${REPO}/issues/${pr}/comments" --input -
+            gh api --method POST "repos/${REPO}/issues/${PR}/comments" --input -
         fi

@@ -21,6 +21,13 @@ const (
 	PathMetrics    = "/metrics" // POST a [MetricsRequest].
 )
 
+// A request is authenticated by an API key, as "Authorization: Bearer <key>",
+// or, when it has a [ForkPR], by this header instead.
+const (
+	HeaderAuthType = "X-Auth-Type"
+	AuthTokenless  = "github-tokenless"
+)
+
 // Limits the portal enforces on a request.
 const (
 	MaxMetrics    = 200 // Metrics in one [MetricsRequest].
