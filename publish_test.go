@@ -92,10 +92,11 @@ func withHead(id identity) identity {
 
 func TestRunIdentity(t *testing.T) {
 	for _, c := range []struct {
-		name string
-		path func(t *testing.T) string
-		want identity
-		err  string
+		name   string
+		path   func(t *testing.T) string
+		forkPR int
+		want   identity
+		err    string
 	}{
 		{name: "push", path: func(t *testing.T) string { return runEvent(t, "push", "owner/repo") },
 			want: withHead(identity{commit: hash(headSHA), branch: "feature", repository: "owner/repo", defaultBranch: "main"})},
@@ -114,6 +115,12 @@ func TestRunIdentity(t *testing.T) {
 			})
 		}, want: identity{commit: hash(headSHA), branch: "main", repository: "owner/repo"}},
 		{name: "fork", path: func(t *testing.T) string { return runEvent(t, "pull_request", "stranger/repo", pr(7)) }, err: "fork"},
+		// The event lists no pull request of a fork.
+		{name: "fork pull request", path: func(t *testing.T) string { return runEvent(t, "pull_request", "stranger/repo") }, forkPR: 8,
+			want: withHead(identity{commit: hash(headSHA), branch: "feature", repository: "owner/repo", defaultBranch: "main", pr: 8, fork: "stranger/repo"})},
+		{name: "fork push", path: func(t *testing.T) string { return runEvent(t, "push", "stranger/repo") }, forkPR: 8, err: "push run from the fork"},
+		{name: "fork deleted", path: func(t *testing.T) string { return runEvent(t, "pull_request", "") }, forkPR: 8, err: "deleted"},
+		{name: "not a fork", path: func(t *testing.T) string { return runEvent(t, "pull_request", "Owner/Repo", pr(7)) }, forkPR: 7, err: "not from a fork"},
 		{name: "dispatch", path: func(t *testing.T) string { return runEvent(t, "workflow_dispatch", "owner/repo") }, err: "workflow_dispatch"},
 		{name: "not workflow_run", path: func(t *testing.T) string {
 			p := filepath.Join(t.TempDir(), "event.json")
@@ -123,7 +130,7 @@ func TestRunIdentity(t *testing.T) {
 		{name: "missing", path: func(t *testing.T) string { return filepath.Join(t.TempDir(), "nope.json") }, err: "reading"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := runIdentity(c.path(t))
+			got, err := runIdentity(c.path(t), c.forkPR)
 			switch {
 			case c.err != "" && (err == nil || !strings.Contains(err.Error(), c.err)):
 				t.Errorf("error %v, want one saying %q", err, c.err)
@@ -294,8 +301,15 @@ func publishEnv(t *testing.T, event string) {
 // the comment it wrote, "" for none, what it printed, and its error.
 func published(t *testing.T, r *Run, api string) (comment, log string, err error) {
 	t.Helper()
+	return publishedFork(t, r, api, "")
+}
+
+// publishedFork is published with MEMBROWSE_FORK_PR, unless it is empty.
+func publishedFork(t *testing.T, r *Run, api, forkPR string) (comment, log string, err error) {
+	t.Helper()
 	dir := t.TempDir()
 	cfg := config{publish: filepath.Join(dir, "memci.json"), out: filepath.Join(dir, "comment.md"), membrowseURL: api}
+	t.Setenv("MEMBROWSE_FORK_PR", forkPR)
 	if err := writeRun(cfg.publish, r); err != nil {
 		t.Fatal(err)
 	}
@@ -428,6 +442,60 @@ func TestUploadIdentity(t *testing.T) {
 	}
 }
 
+// TestPublishFork checks the run of a pull request from a fork is uploaded
+// without a key, under the pull request and commit GitHub names, with none of
+// what the run claims of the repository's history.
+func TestPublishFork(t *testing.T) {
+	p := &portal{statuses: map[string][]int{"/upload": {503, 200}, "/metrics": {200}}}
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+	comparison := srv.URL + "/c/1"
+	p.bodies = map[string]string{"/upload": `{"success": true, "data": {"comparison_url": "` + comparison + `"}}`,
+		"/metrics": `{"success": true, "data": {"metrics_stored": []}}`}
+	publishEnv(t, runEvent(t, "pull_request", "stranger/repo"))
+	t.Setenv("MEMBROWSE_API_KEY", "")
+
+	r := fixtureRun()
+	r.Git.Forced = true
+	r.Git.Ancestry = []string{headSHA, baseSHA} // From the commit filed, as a run may claim.
+	comment, log, err := publishedFork(t, r, srv.URL, "8")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, log)
+	}
+	if !strings.Contains(comment, "]("+comparison+")") {
+		t.Errorf("the comment does not link the report:\n%s", comment)
+	}
+	if len(p.reqs) != 3 || p.reqs[1].URL.Path != "/upload" || p.reqs[2].URL.Path != "/metrics" {
+		t.Fatalf("%d requests; want /upload refused once, then /upload and /metrics", len(p.reqs))
+	}
+	want := map[string]any{"pr_number": 8.0, "repository": "owner/repo", "fork_repository": "stranger/repo", "commit_sha": headSHA}
+	for i, req := range p.reqs {
+		if _, ok := req.Header["Authorization"]; ok || req.Header.Get("X-Auth-Type") != "github-tokenless" {
+			t.Errorf("request %d: headers %v", i, req.Header)
+		}
+		var doc struct {
+			Metadata struct {
+				Context map[string]any `json:"github_context"`
+			} `json:"metadata"`
+		}
+		if err := json.Unmarshal(p.got[i], &doc); err != nil || !reflect.DeepEqual(doc.Metadata.Context, want) {
+			t.Errorf("request %d: github_context %v, %v, want %v", i, doc.Metadata.Context, err, want)
+		}
+		if c := gitOf(t, p.got[i])["commit_hash"]; c != headSHA {
+			t.Errorf("request %d filed under %v, want the event's head %s", i, c, headSHA)
+		}
+	}
+	git := gitOf(t, p.got[1])
+	if git["pr_number"] != "8" || git["repository"] != "owner/repo" || git["base_commit_hash"] != baseSHA {
+		t.Errorf("git %v", git)
+	}
+	for _, k := range []string{"ancestry", "tags", "forced"} {
+		if v, ok := git[k]; ok {
+			t.Errorf("a fork's claim was sent: %s = %v", k, v)
+		}
+	}
+}
+
 func gitOf(t *testing.T, body []byte) map[string]any {
 	t.Helper()
 	var doc struct {
@@ -445,13 +513,29 @@ func gitOf(t *testing.T, body []byte) map[string]any {
 // sent, and leaves the report to post.
 func TestPublishRefuses(t *testing.T) {
 	for _, c := range []struct {
-		name  string
-		setup func(t *testing.T)
-		err   string // "" for none.
+		name   string
+		setup  func(t *testing.T)
+		forkPR string
+		err    string // "" for none.
 	}{
 		{name: "fork", setup: func(t *testing.T) {
 			t.Setenv("GITHUB_EVENT_PATH", runEvent(t, "pull_request", "stranger/repo", pr(7)))
 		}, err: "fork"},
+		{name: "fork with key", setup: func(t *testing.T) {
+			t.Setenv("GITHUB_EVENT_PATH", runEvent(t, "pull_request", "stranger/repo"))
+		}, forkPR: "8", err: "MEMBROWSE_API_KEY is set"},
+		{name: "fork in the measuring job", setup: func(t *testing.T) {
+			t.Setenv("MEMBROWSE_API_KEY", "")
+			t.Setenv("GITHUB_EVENT_NAME", "pull_request")
+		}, forkPR: "8", err: "workflow_run"},
+		{name: "not a fork", setup: func(t *testing.T) {
+			t.Setenv("MEMBROWSE_API_KEY", "")
+			t.Setenv("GITHUB_EVENT_PATH", runEvent(t, "pull_request", "owner/repo", pr(7)))
+		}, forkPR: "7", err: "not from a fork"},
+		{name: "bad pull request number", setup: func(t *testing.T) {
+			t.Setenv("MEMBROWSE_API_KEY", "")
+			t.Setenv("GITHUB_EVENT_PATH", runEvent(t, "pull_request", "stranger/repo"))
+		}, forkPR: "x", err: "not a pull request number"},
 		{name: "measuring job", setup: func(t *testing.T) { t.Setenv("GITHUB_EVENT_NAME", "pull_request") }, err: "workflow_run"},
 		{name: "no key", setup: func(t *testing.T) { t.Setenv("MEMBROWSE_API_KEY", "") }},
 	} {
@@ -459,7 +543,7 @@ func TestPublishRefuses(t *testing.T) {
 			p, api := okPortal(t, `{}`)
 			publishEnv(t, runEvent(t, "push", "owner/repo"))
 			c.setup(t)
-			comment, _, err := published(t, fixtureRun(), api)
+			comment, _, err := publishedFork(t, fixtureRun(), api, c.forkPR)
 			if c.err == "" && err != nil || c.err != "" && (err == nil || !strings.Contains(err.Error(), c.err)) {
 				t.Errorf("error %v, want one saying %q", err, c.err)
 			}
@@ -525,6 +609,26 @@ func TestPublishPortalErrors(t *testing.T) {
 		if !strings.HasPrefix(comment, defaultMarker) || strings.Contains(comment, "MemBrowse") {
 			t.Errorf("HTTP %d: comment:\n%s", c.status, comment)
 		}
+	}
+}
+
+// TestPublishForkRefused checks the portal's reason for refusing a fork's
+// upload is reported, not a key there is none of.
+func TestPublishForkRefused(t *testing.T) {
+	p := &portal{statuses: map[string][]int{"/upload": {401}},
+		bodies: map[string]string{"/upload": `{"success": false, "error": "PR validation failed"}`}}
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+	publishEnv(t, runEvent(t, "pull_request", "stranger/repo"))
+	t.Setenv("MEMBROWSE_API_KEY", "")
+	r := fixtureRun()
+	r.Bench = nil
+	comment, _, err := publishedFork(t, r, srv.URL, "8")
+	if err == nil || !strings.Contains(err.Error(), `HTTP 401: "PR validation failed"`) {
+		t.Error(err)
+	}
+	if !strings.HasPrefix(comment, defaultMarker) {
+		t.Errorf("comment:\n%s", comment)
 	}
 }
 

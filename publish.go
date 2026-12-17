@@ -27,8 +27,11 @@ import (
 //     text, never as Markdown.
 //   - The API key is read from MEMBROWSE_API_KEY alone, never a flag, and is
 //     never printed.
-//   - In GitHub Actions it uploads from a workflow_run job only, and refuses a
-//     run from a fork: the project's key does not vouch for a stranger's build.
+//   - In GitHub Actions it uploads from a workflow_run job only, and refuses to
+//     send the key with a run from a fork: the project's key does not vouch for
+//     a stranger's build. With MEMBROWSE_FORK_PR such a run is uploaded without a key,
+//     as what it is: the portal checks with GitHub that the commit is of that
+//     pull request, and files the report under it alone.
 //   - Which commit, branch and pull request an upload is filed under comes
 //     from the event GitHub wrote, not from FILE, and so do the commit's
 //     message, author and time when the event has them.
@@ -56,7 +59,8 @@ type identity struct {
 	branch        string
 	repository    string
 	defaultBranch string
-	pr            int // 0: not a pull request.
+	pr            int    // 0: not a pull request.
+	fork          string // The fork the run is from, "" for none.
 	// The commit's details, from the event's head_commit; message is "" when
 	// the event has none for the commit, and the run's are kept.
 	message, authorName, authorEmail string
@@ -83,17 +87,32 @@ func (id *identity) apply(g *membrowse.Git) {
 		g.AuthorName, g.AuthorEmail = id.authorName, id.authorEmail
 	}
 	g.PRNumber = id.pr // A report names a pull request only with its number.
+	if id.fork != "" {
+		// Claims about the repository's history, which are not a fork's to
+		// make.
+		g.Ancestry.Reset()
+		g.Tags, g.Forced = nil, false
+	}
+}
+
+// forkPR is what authenticates the uploads of a run from a fork, or zero.
+func (id *identity) forkPR() membrowse.ForkPR {
+	if id.fork == "" {
+		return membrowse.ForkPR{}
+	}
+	return membrowse.ForkPR{Number: id.pr, Repository: id.repository, Fork: id.fork}
 }
 
 // runIdentity reads the identity of the run that wrote memci.json from the
-// workflow_run event at path. It refuses a run from a fork, and a run of an
-// event other than push and pull_request.
+// workflow_run event at path. It refuses a run of an event other than push and
+// pull_request, and a run from a fork unless forkPR is the number of its pull
+// request, which the event leaves out for a fork.
 //
 // A pull request run measured GitHub's merge of the head into the base, so its
 // uploads are filed under the head commit, with that commit's message, author
 // and time, and the base the run measured against as their parent, which is
 // how the portal compares a pull request.
-func runIdentity(path string) (identity, error) {
+func runIdentity(path string, forkPR int) (identity, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return identity{}, fmt.Errorf("reading the workflow_run event: %w", err)
@@ -128,13 +147,20 @@ func runIdentity(path string) (identity, error) {
 		return identity{}, fmt.Errorf("reading the workflow_run event: %w", err)
 	}
 	run := &ev.WorkflowRun
+	fork := !strings.EqualFold(run.HeadRepository.FullName, ev.Repository.FullName)
 	switch {
 	case run.HeadSHA == "" || ev.Repository.FullName == "":
 		return identity{}, errors.New("the event is not a workflow_run event")
-	case !strings.EqualFold(run.HeadRepository.FullName, ev.Repository.FullName):
+	case fork && forkPR == 0:
 		return identity{}, fmt.Errorf("refusing to upload a run from the fork %q", run.HeadRepository.FullName)
 	case run.Event != "push" && run.Event != "pull_request":
 		return identity{}, fmt.Errorf("refusing to upload a run of a %q event; only push and pull_request runs are uploaded", run.Event)
+	case !fork && forkPR != 0:
+		return identity{}, errors.New("MEMBROWSE_FORK_PR: the run is not from a fork")
+	case fork && run.Event != "pull_request":
+		return identity{}, fmt.Errorf("refusing to upload a %s run from the fork %q", run.Event, run.HeadRepository.FullName)
+	case fork && run.HeadRepository.FullName == "":
+		return identity{}, errors.New("MEMBROWSE_FORK_PR: the event does not name the fork, which may have been deleted")
 	}
 	head, err := membrowse.ParseHash(run.HeadSHA)
 	if err != nil {
@@ -155,11 +181,15 @@ func runIdentity(path string) (identity, error) {
 	if run.Event == "pull_request" && len(run.PullRequests) > 0 {
 		id.pr = run.PullRequests[0].Number
 	}
+	if fork {
+		id.pr, id.fork = forkPR, run.HeadRepository.FullName
+	}
 	return id, nil
 }
 
 // publish renders the report of the run in cfg.publish to cfg.out, after
-// uploading it to MemBrowse if MEMBROWSE_API_KEY is set. A failed upload
+// uploading it to MemBrowse if MEMBROWSE_API_KEY is set, or MEMBROWSE_FORK_PR,
+// the number memci/publish found for a fork's pull request. A failed upload
 // still leaves the report written, without its link, and is returned.
 func publish(cfg config, log io.Writer) error {
 	r, err := readRun(cfg.publish)
@@ -168,8 +198,9 @@ func publish(cfg config, log io.Writer) error {
 	}
 	var links map[string]string
 	var errs []error
-	if key := os.Getenv("MEMBROWSE_API_KEY"); key != "" {
-		links, err = upload(cfg, r, key, log)
+	key, fork := os.Getenv("MEMBROWSE_API_KEY"), os.Getenv("MEMBROWSE_FORK_PR")
+	if key != "" || fork != "" {
+		links, err = upload(cfg, r, key, fork, log)
 		if err != nil {
 			errs = append(errs, err)
 		}
@@ -182,14 +213,28 @@ func publish(cfg config, log io.Writer) error {
 
 // upload sends the MemBrowse reports and benchmark metrics of r to the
 // portal, and returns the Markdown linking each report, by target name.
-func upload(cfg config, r *Run, key string, log io.Writer) (map[string]string, error) {
+func upload(cfg config, r *Run, key, forkNumber string, log io.Writer) (map[string]string, error) {
+	forkPR := 0
+	if forkNumber != "" {
+		if key != "" {
+			return nil, errors.New("MEMBROWSE_FORK_PR uploads without an API key, and MEMBROWSE_API_KEY is set")
+		}
+		n, err := strconv.Atoi(forkNumber)
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("MEMBROWSE_FORK_PR: %q is not a pull request number", forkNumber)
+		}
+		forkPR = n
+	}
 	var id *identity
+	var fork membrowse.ForkPR
 	if os.Getenv("GITHUB_EVENT_NAME") == "workflow_run" {
-		got, err := runIdentity(os.Getenv("GITHUB_EVENT_PATH"))
+		got, err := runIdentity(os.Getenv("GITHUB_EVENT_PATH"), forkPR)
 		if err != nil {
 			return nil, err
 		}
-		id = &got
+		id, fork = &got, got.forkPR()
+	} else if forkPR != 0 {
+		return nil, errors.New("MEMBROWSE_FORK_PR needs the workflow_run event of the fork's run")
 	} else if os.Getenv("GITHUB_ACTIONS") == "true" {
 		return nil, errors.New("in GitHub Actions memci uploads only from a workflow_run job, which runs no PR code; use memci/publish")
 	}
@@ -233,7 +278,7 @@ func upload(cfg config, r *Run, key string, log io.Writer) (map[string]string, e
 			first = t.Name
 		}
 		rep := membrowse.Report{
-			Meta:     membrowse.Metadata{Target: t.Name, AnalysisVersion: r.Tool, Identical: t.Identical, Git: git},
+			Meta:     membrowse.Metadata{Target: t.Name, AnalysisVersion: r.Tool, Identical: t.Identical, Git: git, ForkPR: fork},
 			Analysis: t.MemoryAnalysis,
 		}
 		u.body = rep.AppendJSON(u.body[:0])
@@ -247,6 +292,7 @@ func upload(cfg config, r *Run, key string, log io.Writer) (map[string]string, e
 	if r.Bench != nil {
 		reqs := benchMetrics(r.Bench, first, git.Commit, log)
 		for i := range reqs {
+			reqs[i].ForkPR = fork
 			u.body = reqs[i].AppendJSON(u.body[:0])
 			if err := u.metrics(first, reqs[i].Len()); err != nil {
 				errs = append(errs, fmt.Errorf("metrics of %s: %w", first, err))
@@ -295,7 +341,7 @@ func benchMetrics(b *Benchmarks, target string, commit membrowse.Hash, log io.Wr
 
 type uploader struct {
 	client internal.HTTPClient
-	key    string
+	key    string // Empty when the requests have a [membrowse.ForkPR].
 	log    io.Writer
 	sleep  func(time.Duration)
 	body   []byte // The request body to send.
@@ -368,7 +414,7 @@ func (u *uploader) metrics(target string, n int) error {
 func (u *uploader) result(status int, resp []byte, success *bool, msg *string, decode func() error) error {
 	err := decode()
 	switch {
-	case status == 401:
+	case status == 401 && u.key != "":
 		return errors.New("HTTP 401: the portal refused MEMBROWSE_API_KEY")
 	case status < 200 || status > 299:
 		if err == nil && *msg != "" {
@@ -407,7 +453,11 @@ func (u *uploader) try(path string) (int, []byte, error) {
 	defer cancel()
 	c := &u.client
 	c.NewRequest("POST", path)
-	if !c.SetHeader("Content-Type", "application/json") || !c.SetHeader("Authorization", "Bearer "+u.key) ||
+	auth, credential := "Authorization", "Bearer "+u.key
+	if u.key == "" {
+		auth, credential = membrowse.HeaderAuthType, membrowse.AuthTokenless
+	}
+	if !c.SetHeader("Content-Type", "application/json") || !c.SetHeader(auth, credential) ||
 		!c.SetHeader("User-Agent", "memci") {
 		return 0, nil, internal.ErrRequestTooLarge
 	}
