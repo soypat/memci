@@ -102,6 +102,36 @@ type Git struct {
 	Ancestry Ancestry
 }
 
+// ForkPR names the pull request from a fork that a request is for, in place of
+// an API key: the portal asks GitHub whether the pull request is of that fork
+// and has the request's commit. It takes such requests for public projects
+// only, and lets them change nothing but that pull request's reports. The zero
+// value stands for none.
+type ForkPR struct {
+	Number     int
+	Repository string // "owner/repo" the pull request is opened against.
+	Fork       string // "owner/repo" it comes from.
+}
+
+// write adds p to a request's metadata, unless it is zero.
+func (p *ForkPR) write(w *jsonx.Writer, commit Hash) {
+	if *p == (ForkPR{}) {
+		return
+	}
+	var buf [40]byte
+	w.Key("github_context")
+	w.BeginObject()
+	w.Key("pr_number")
+	w.Int(int64(p.Number))
+	w.Key("repository")
+	w.String(p.Repository)
+	w.Key("fork_repository")
+	w.String(p.Fork)
+	w.Key("commit_sha")
+	w.Bytes(commit.AppendHex(buf[:0]))
+	w.EndObject()
+}
+
 // Metadata identifies what a [Report] describes. Its strings are few and set
 // once per upload, so unlike an [Analysis] it holds them as Go strings.
 type Metadata struct {
@@ -113,6 +143,7 @@ type Metadata struct {
 	Identical   bool
 	BuildFailed bool
 	Git         Git
+	ForkPR      ForkPR // Set when the request has no API key.
 }
 
 // AppendJSON appends the metadata object of an upload.
@@ -201,5 +232,6 @@ func (m *Metadata) write(w *jsonx.Writer) {
 		w.EndArray()
 	}
 	w.EndObject()
+	m.ForkPR.write(w, g.Commit)
 	w.EndObject()
 }

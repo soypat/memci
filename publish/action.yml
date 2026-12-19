@@ -10,10 +10,13 @@ description: Post a memci report to its pull request, and upload the run's MemBr
 #     every name the change chose shown as text. Links to the MemBrowse reports
 #     it uploaded are added only if they lead to the portal.
 #   - The API key reaches memci only for runs from this repository, and memci
-#     refuses a run from a fork too. It files each report under the commit,
-#     branch and pull request GitHub's event names, not the ones memci.json
+#     refuses to send it with a run from a fork too. It files each report under
+#     the commit, branch and pull request GitHub names, not the ones memci.json
 #     claims.
-#   - Pull requests from forks get the comment, without an upload.
+#   - Runs of pull requests from forks are uploaded only with upload-forks, and
+#     without the key: MemBrowse checks with GitHub that the commit is of that
+#     pull request, and files the report under it alone. It does so for public
+#     projects only.
 
 inputs:
   run-id:
@@ -25,8 +28,14 @@ inputs:
   membrowse-api-key:
     description: |
       MemBrowse API key, such as secrets.MEMBROWSE_API_KEY. Empty skips the
-      upload. Runs from forks are never uploaded.
+      upload. It is not sent with runs from forks; see upload-forks.
     default: ""
+  upload-forks:
+    description: |
+      "true" also uploads the runs of pull requests from forks, without the
+      key. It needs membrowse-api-key set, a public repository and an open
+      source MemBrowse project; the upload fails for any other project.
+    default: "false"
 
 runs:
   using: composite
@@ -39,12 +48,31 @@ runs:
         run-id: ${{ inputs.run-id }}
         github-token: ${{ inputs.token }}
 
-    # Uploads, when there is a key and the run is this repository's, then
-    # renders the comment linking the uploads. Expression string comparison
-    # ignores case, as GitHub's repository names do. A failed upload still
-    # leaves the comment to post.
+    # The pull request of a fork's run, which workflow_run leaves out, so
+    # MemBrowse can take its upload without the key, if upload-forks asks for
+    # it. Public repositories only. A failed lookup only skips that upload.
+    - id: fork
+      if: ${{ inputs.upload-forks == 'true' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name != github.repository && !github.event.repository.private && inputs.membrowse-api-key != '' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+        HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+      run: |
+        pr="$(gh api -X GET "repos/${REPO}/pulls" -f state=open -f head="${HEAD_OWNER}:${HEAD_BRANCH}" \
+          --jq "map(select(.head.sha == \"${HEAD_SHA}\")) | .[0].number // empty")"
+        echo "pr=${pr}" >> "${GITHUB_OUTPUT}"
+
+    # Uploads, with the key when the run is this repository's and under its pull
+    # request when it is a fork's, then renders the comment linking the uploads.
+    # Expression string comparison ignores case, as GitHub's repository names
+    # do. A failed upload still leaves the comment to post.
     - shell: bash
       env:
+        MEMBROWSE_FORK_PR: ${{ steps.fork.outputs.pr }}
         MEMBROWSE_API_KEY: ${{ github.event.workflow_run.head_repository.full_name == github.repository && inputs.membrowse-api-key || '' }}
       run: |
         set -euo pipefail
