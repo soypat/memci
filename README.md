@@ -207,8 +207,9 @@ jobs:
           membrowse-api-key: ${{ secrets.MEMBROWSE_API_KEY }}
 ```
 
-It comments on pull requests and uploads their runs, those from forks
-[included](#uploading). Drop the second file if the job summary is
+It comments on pull requests, those from forks included, and uploads runs of
+the repository's own branches. `upload-forks: true` uploads those of pull
+requests from forks [too](#uploading). Drop the second file if the job summary is
 enough; the first one writes the report there either way. memci/publish was
 called memci/comment before it uploaded.
 
@@ -453,11 +454,11 @@ key, so:
   alone and never prints it.
 - The key is not sent with a run from a fork. GitHub hands a `workflow_run` job
   secrets even when a fork started the run, so memci/publish withholds the key
-  from such runs and memci refuses to send it as well. Their reports are uploaded
-  without one: MemBrowse asks GitHub whether the commit is of that pull request,
-  and files the report under it alone. It takes these for public projects only,
-  and memci/publish skips them in a private repository, whose pull requests from
-  forks get the comment only.
+  from such runs and memci refuses to send it as well. With `upload-forks: true`
+  their reports are uploaded without one: MemBrowse asks GitHub whether the
+  commit is of that pull request, and files the report under it alone. It takes
+  these for open source projects only, and memci/publish skips them in a private
+  repository. Otherwise pull requests from forks get the comment only.
 - memci refuses a `memci.json` it would not have written: of another version,
   with a field it does not know, or past its bounds. It builds each request
   from the file's checked fields, and files it under the commit, branch,

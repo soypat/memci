@@ -489,7 +489,7 @@ func TestPublishFork(t *testing.T) {
 	if git["pr_number"] != "8" || git["repository"] != "owner/repo" || git["base_commit_hash"] != baseSHA {
 		t.Errorf("git %v", git)
 	}
-	for _, k := range []string{"ancestry", "tags", "forced"} {
+	for _, k := range []string{"ancestry", "tags", "forced", "pr_name", "pr_author_name"} {
 		if v, ok := git[k]; ok {
 			t.Errorf("a fork's claim was sent: %s = %v", k, v)
 		}

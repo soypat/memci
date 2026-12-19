@@ -88,10 +88,11 @@ func (id *identity) apply(g *membrowse.Git) {
 	}
 	g.PRNumber = id.pr // A report names a pull request only with its number.
 	if id.fork != "" {
-		// Claims about the repository's history, which are not a fork's to
-		// make.
+		// Claims about the repository's history, and about who opened the
+		// pull request, which are not a fork's to make.
 		g.Ancestry.Reset()
 		g.Tags, g.Forced = nil, false
+		g.PRName, g.PRAuthor = "", ""
 	}
 }
 
